@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# relay-test.sh — диагностика задержек, потерь пакетов и состояния сети. Запускается на КЛИЕНТЕ (macOS или Linux).
+# speedtest.sh — диагностика задержек, потерь пакетов и состояния сети. Запускается на КЛИЕНТЕ (macOS или Linux).
 #
 # Что делает: спрашивает IP relay (обязательно) и IP backend (если нужен), затем с клиента меряет пинг и потери
 # до своего шлюза, контрольных российских адресов (Яндекс, VK), relay и backend, строит маршруты (mtr),
 # проверяет MTU пути, время TCP/TLS-соединений и сравнивает счётчики сетевой карты и TCP до/после теста.
 # Каждая команда показана в отчёте вместе с выводом. Отчёт выводится только в консоль, файл не создаётся.
 #
-# Запуск:  curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/relay-test.sh | sudo bash
+# Запуск:  curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/speedtest.sh | sudo bash
 #
 # Совместимость: скрипт работает в bash 3.2 (стандартный bash на macOS), поэтому без ассоциативных массивов.
 
@@ -493,7 +493,7 @@ for i in "${!MTU_NAME[@]}"; do
 done
 
 emit ""
-emit "${B}${CYN}━━ ИТОГ: relay-test.sh $RT_VERSION ━━${R}"
+emit "${B}${CYN}━━ ИТОГ: speedtest.sh $RT_VERSION ━━${R}"
 emit "  клиент: ${B}${PUB_IP}${R} ($(hostname)), интерфейс $DEV, шлюз ${GW:-нет}"
 emit "  relay:  ${RELAY_IP}   backend: ${BACKEND_IP:-не указан}"
 emit "  время:  $(date -u '+%F %T') UTC, тест шёл $((SECONDS - T_START)) с"
@@ -514,12 +514,12 @@ emit ""
 emit "${B}  Текст для обращения в поддержку (хостинг relay или интернет-провайдер)${R}"
 emit "  ${D}— по-русски —${R}"
 emit "  Здравствуйте! С клиента (публичный IP ${PUB_IP}, интерфейс ${DEV}, шлюз ${GW:-?}) при работе с relay ${RELAY_IP}${BACKEND_IP:+ и backend ${BACKEND_IP}} наблюдаются потери пакетов и просадки скорости."
-emit "  Автоматическая диагностика (relay-test.sh ${RT_VERSION}, $(date -u '+%F %T') UTC) показала:"
+emit "  Автоматическая диагностика (speedtest.sh ${RT_VERSION}, $(date -u '+%F %T') UTC) показала:"
 for f in "${FIND_RU[@]}"; do emit "   - $f"; done
 emit "  Прошу проверить сеть на указанном участке, стык с апстримом, ограничения скорости и числа пакетов в секунду (pps). Полный вывод команд могу предоставить."
 emit "  ${D}— in English —${R}"
 emit "  Hello! From the client (public IP ${PUB_IP}, interface ${DEV}, gateway ${GW:-?}) we see packet loss and degraded throughput when working with relay ${RELAY_IP}${BACKEND_IP:+ and backend ${BACKEND_IP}}."
-emit "  An automated diagnostic (relay-test.sh ${RT_VERSION}, $(date -u '+%F %T') UTC) shows:"
+emit "  An automated diagnostic (speedtest.sh ${RT_VERSION}, $(date -u '+%F %T') UTC) shows:"
 for f in "${FIND_EN[@]}"; do emit "   - $f"; done
 emit "  Please check the network segment mentioned above, the upstream peering, and any rate / packets-per-second limits. The full command output is available on request."
 emit ""
