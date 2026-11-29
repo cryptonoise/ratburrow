@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.24"
+RB_PART_VERSION="4.25"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -513,7 +513,9 @@ do_status() {
   for u in $UNITS; do
     unit_exists "$u" && echo "$u: $(stale_limit "$u" && echo "работает со старым GOMEMLIMIT (нужно: chain-memory activate)" || echo "ок")"
   done
+  if [ -r /sys/fs/cgroup/system.slice/x-ui.service/memory.current ]; then
   echo "cgroup x-ui: $(cat /sys/fs/cgroup/system.slice/x-ui.service/memory.current 2>/dev/null) байт, max=$(cat /sys/fs/cgroup/system.slice/x-ui.service/memory.max 2>/dev/null)"
+  fi
 }
 
 [ "$#" -gt 0 ] || set -- status
@@ -953,7 +955,8 @@ EOF
 
 
   # сетевые твики на BACKEND (та же функция, что и на RELAY)
-  { declare -f tune_network; echo 'tune_network "$@"'; } > "$D/tune.sh"
+  { declare -f net_tune_install tune_network; echo 'tune_network "$@"'; } > "$D/tune.sh"
+  { declare -f net_tune_install; echo 'net_tune_install "$@"'; } > "$D/net-tune.sh"
 
   # RELAY: финальный конфиг nginx (сайт, панель, секретные пути, «живые» эндпоинты)
   cat > "$D/nginx-final.py" <<'PYEOF'
@@ -2784,6 +2787,8 @@ rm -f /etc/systemd/system/chain-bridge.service /usr/local/bin/chain-xray /usr/lo
 rm -rf /etc/chain-bridge
 userdel chainbridge >/dev/null 2>&1 || true
 rm -f /etc/sysctl.d/99-relay-network-tuning.conf /etc/modules-load.d/relay-bbr.conf
+systemctl disable --now rb-net-tune.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/rb-net-tune.service /usr/local/sbin/rb-net-tune
 systemctl daemon-reload
 rm -f /usr/local/bin/chain-restart-bridge /usr/local/bin/chain-incident /etc/logrotate.d/chain-incidents /etc/systemd/journald.conf.d/chain-limits.conf
 rm -rf /var/lib/chain-incident

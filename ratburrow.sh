@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.24"
+RB_VERSION="4.25"
 NAME="RatBurrow"
 
 set -u
@@ -366,7 +366,52 @@ die() {
   exit 1
 }
 
-# сетевые твики: BBR, буферы TCP/UDP, MTU probing и др. (применяется на RELAY и BACKEND)
+# fq на основном интерфейсе и кольцо приёма сетевой карты. sysctl net.core.default_qdisc действует только на новые интерфейсы, а у хостера
+# интерфейс обычно уже стоит на fq_codel или pfifo_fast; BBR без fq работает без pacing в ядре, и скорость на потерях (особенно upload) хуже.
+# fq ставится сразу и без обрыва связи; кольцо приёма (ethtool -G) меняется только при загрузке: на части драйверов смена на мгновение сбрасывает линк.
+net_tune_install() {
+  cat > /usr/local/sbin/rb-net-tune <<'RBNT'
+#!/bin/sh
+# rb-net-tune: fq на основном интерфейсе; при загрузке (без аргумента) ещё и кольцо приёма NIC на максимум. Аргумент fq — только qdisc.
+mode=${1:-all}
+dev=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+[ -n "$dev" ] || exit 0
+if command -v tc >/dev/null 2>&1; then
+  if tc qdisc show dev "$dev" 2>/dev/null | grep -q '^qdisc mq '; then
+    for c in $(tc qdisc show dev "$dev" 2>/dev/null | awk '$4 == "parent" { print $5 }'); do tc qdisc replace dev "$dev" parent "$c" fq 2>/dev/null; done
+  else
+    tc qdisc replace dev "$dev" root fq 2>/dev/null
+  fi
+fi
+if [ "$mode" = all ] && command -v ethtool >/dev/null 2>&1; then
+  max=$(ethtool -g "$dev" 2>/dev/null | awk '/^Pre-set/ { p = 1 } /^Current/ { p = 0 } p && /^RX:/ { print $2; exit }')
+  cur=$(ethtool -g "$dev" 2>/dev/null | awk '/^Current/ { p = 1 } p && /^RX:/ { print $2; exit }')
+  if [ -n "$max" ] && [ -n "$cur" ] && [ "$cur" -lt "$max" ] 2>/dev/null; then ethtool -G "$dev" rx "$max" 2>/dev/null; fi
+fi
+exit 0
+RBNT
+  chmod 755 /usr/local/sbin/rb-net-tune
+  cat > /etc/systemd/system/rb-net-tune.service <<'RBUNIT'
+[Unit]
+Description=RatBurrow: fq и кольцо приёма сетевой карты
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rb-net-tune
+
+[Install]
+WantedBy=multi-user.target
+RBUNIT
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable rb-net-tune.service >/dev/null 2>&1 || true
+  /usr/local/sbin/rb-net-tune fq || true
+  return 0
+}
+
+# сетевые твики: BBR, fq, буферы TCP/UDP, MTU probing и др. (применяется на RELAY и BACKEND)
 tune_network() {
   local f=/etc/sysctl.d/99-relay-network-tuning.conf
   modprobe tcp_bbr 2>/dev/null || true
@@ -395,6 +440,7 @@ tune_network() {
     if [ -e /proc/sys/net/mptcp/enabled ]; then echo "net.mptcp.enabled=0"; fi   # MPTCP не используется: лишнюю поверхность отключаем
   } > "$f"
   sysctl -q -p "$f" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+  net_tune_install
   # журнал systemd не должен разрастаться на маленьком VPS
   mkdir -p /etc/systemd/journald.conf.d
   printf '[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=14day\n' > /etc/systemd/journald.conf.d/chain-limits.conf
@@ -1264,8 +1310,8 @@ run_install() {
 
   # [3] сеть
   section "Сетевая оптимизация (RELAY и BACKEND)"
-  step_run "RELAY: BBR, буферы TCP, MTU probing, keepalive, MPTCP выключен, лимиты журнала" tune_network || warn "твики на RELAY применены не полностью"
-  step_run "BACKEND: BBR, буферы TCP, MTU probing, keepalive, MPTCP выключен, лимиты журнала" rscript "$TMPD/tune.sh" || warn "твики на BACKEND применены не полностью"
+  step_run "RELAY: BBR и fq, буферы TCP, MTU probing, keepalive, MPTCP выключен, лимиты журнала" tune_network || warn "твики на RELAY применены не полностью"
+  step_run "BACKEND: BBR и fq, буферы TCP, MTU probing, keepalive, MPTCP выключен, лимиты журнала" rscript "$TMPD/tune.sh" || warn "твики на BACKEND применены не полностью"
 
   # [4] пакеты и firewall RELAY
   section "RELAY: пакеты и firewall"
@@ -1469,6 +1515,7 @@ run_component_update() {
   info "BACKEND: сторож запоминает версию Xray моста; при запуске скрипта RELAY спрашивает её по тому же ограниченному SSH-ключу (команда «версия»)"
   info "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY); инбаунд пользователей переводится на stream-up (как туннель), параметры packet-up убираются; клиенты получают режим с подпиской — при неудачной проверке всё возвращается"
   info "RELAY: nginx перезапустится с MALLOC_* (иначе память воркера раздувается до сотен МБ из-за фрагментации heap) и окном HTTP/2 2 МБ на поток (вместо 4 МБ), кадрами 16 КБ и буфером чтения 64 КБ для XHTTP: соединения оборвутся на несколько секунд"
+  info "RELAY и BACKEND: fq на сетевом интерфейсе (BBR без fq работает без pacing; поднимается и при загрузке), кольцо приёма сетевой карты на максимум при загрузке"
   info "RELAY и BACKEND: zram-своп, потолок TCP-памяти и размеров сокетных буферов, защита x-ui, Xray и моста от OOM с автоперезапуском (лимиты и earlyoom версии 4.16 убираются); в инбаунде пользователей сервер буферизует не более 12 POST вне очереди вместо 30"
   info "пользователи, пути клиентов, подписка и сертификат не меняются; 3x-ui перезапустится один раз (потоки оборвутся на несколько секунд, мост переподключится сам)"
   confirm "Обновить компоненты?" || { echo "  Отменено."; return 0; }
@@ -1482,10 +1529,12 @@ run_component_update() {
   step_run "RELAY: nginx — возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 2 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
   step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
   step_run "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY)" install -m 755 "$TMPD/speedtest.py" /usr/local/bin/chain-speedtest || warn "chain-speedtest не установлен"
+  step_run "RELAY: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" net_tune_install || warn "fq на RELAY не применён (см. лог)"
   section "BACKEND"
   step_run "Инструменты моста (chain-update-bridge записывает версию Xray)" rscript "$TMPD/bridge-tools.sh" || die "инструменты моста не обновлены (см. лог)"
   step_run "Сторож моста (запоминает версию Xray) и команда «версия» для RELAY" rscript "$TMPD/watchdog-install.sh" || die "BACKEND не обновлён (см. лог)"
   step_run "BACKEND: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск); мост перезапустится" rscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти на BACKEND применены не полностью (см. лог)"
+  step_run "BACKEND: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" rscript "$TMPD/net-tune.sh" || warn "fq на BACKEND не применён (см. лог)"
   section "Скорость отправки"
   step_run "RELAY: журналы Xray и буфер соединения в 3x-ui (перезапуск x-ui, если шаблон изменился)" apply_relay_harden || warn "журналы и буфер Xray не изменены (см. лог)"
   step_run "Режим stream-up в инбаунде пользователей: применение и проверка (при неудаче откат)" apply_speed_tuning || warn "режим stream-up не применён (подробности в логе); остальное обновлено"
@@ -1741,6 +1790,8 @@ relay_uninstall() {  # relay_uninstall rm_xui rm_web
     rm -rf /usr/local/x-ui /etc/x-ui /etc/systemd/system/x-ui.service /usr/bin/x-ui
   fi
   rm -f /etc/sysctl.d/99-relay-network-tuning.conf /etc/modules-load.d/relay-bbr.conf
+  systemctl disable --now rb-net-tune.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/rb-net-tune.service /usr/local/sbin/rb-net-tune
   systemctl daemon-reload
   ufw --force reload >/dev/null 2>&1 || true
   rm -f "$CONF_FILE" "$REPORT_FILE" "$MARKER_FILE"

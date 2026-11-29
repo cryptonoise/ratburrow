@@ -5,7 +5,7 @@
 #   Windows (Git Bash, без sudo): curl -fsSL <та же ссылка> | bash
 # Совместимость: bash 3.2 (стандартный на macOS), без ассоциативных массивов.
 
-ST_VERSION="2.5"
+ST_VERSION="2.6"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -21,7 +21,7 @@ elif locale -a 2>/dev/null | grep -qi '^en_US.utf-\?8$'; then export LC_ALL=en_U
 else export LC_ALL=C; fi
 
 # ───────────────────────── параметры ─────────────────────────
-RELAY_IP=""; BACKEND_IP=""; DOMAIN=""; RELAY_PORT=22; BACKEND_PORT=22
+RELAY_IP=""; BACKEND_IP=""; DOMAIN=""; RELAY_PORT=1119; BACKEND_PORT=1119
 SPEED=1; REMOTE=1
 COUNT=100; PING_I=0.2; MTR_COUNT=150; PROBES=60; XFER_SEC=7; BIG_COUNT=50
 case $PLAT in
@@ -36,9 +36,9 @@ have timeout && TMO="timeout"; have gtimeout && TMO="gtimeout"
 # ───────────────────────── оформление ─────────────────────────
 if [ -t 1 ]; then
   B=$'\033[1m'; D=$'\033[2m'; R=$'\033[0m'; RED=$'\033[31m'; GRN=$'\033[32m'; YLW=$'\033[33m'; CYN=$'\033[36m'
-  BRED=$'\033[1;31m'; BYLW=$'\033[1;33m'; BGRN=$'\033[1;32m'
+  BRED=$'\033[1;31m'; BYLW=$'\033[1;33m'; BGRN=$'\033[1;32m'; BCYN=$'\033[1;96m'
 else
-  B=""; D=""; R=""; RED=""; GRN=""; YLW=""; CYN=""; BRED=""; BYLW=""; BGRN=""
+  B=""; D=""; R=""; RED=""; GRN=""; YLW=""; CYN=""; BRED=""; BYLW=""; BGRN=""; BCYN=""
 fi
 FRAMES=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 GRAD=(39 45 51 50 49 48 78 114 150 186 222 216 210 204 198 199 165 129 93 63)
@@ -65,7 +65,11 @@ trap 'echo; echo "прервано"; exit 130' INT TERM
 
 emit() { printf '%s\n' "$*"; }
 SEC_N=0
-section() { SEC_N=$((SEC_N + 1)); emit ""; emit "${B}${CYN}━━ ${SEC_N}. $* ━━${R}"; }
+# яркий заголовок раздела: переливающийся градиент (в UTF-8 терминале) или ярко-голубой жирный
+hl() {
+  if [ -t 1 ] && [[ "${LC_ALL:-}" == *[Uu][Tt][Ff]* ]]; then grad_text "$1"; else printf '%s%s%s' "$BCYN" "$1" "$R"; fi
+}
+section() { SEC_N=$((SEC_N + 1)); emit ""; emit "${B}$(hl "━━ ${SEC_N}. $* ━━")${R}"; }
 note() { emit "  ${D}$*${R}"; }
 okm() { emit "  ${GRN}✔${R} $*"; }
 warnm() { emit "  ${BYLW}▲${R} $*"; }
@@ -169,24 +173,29 @@ key_install() {
 }
 key_valid() { ssh-keygen -y -P "" -f "$1" >/dev/null 2>&1; }
 read_key() {
-  local dest="$1" what="$2" line tries=0
+  local dest="$1" what="$2" line tries=0 old="" ok=0
   while [ $tries -lt 4 ]; do
     tries=$((tries + 1))
-    printf '  %s%s%s %s(путь к файлу или вставка ключа целиком, ввод скрыт; Enter — пропустить)%s: ' "$B" "$what" "$R" "$D" "$R"
-    IFS= read -r -s line </dev/tty || return 1
-    echo
+    printf '  %s%s%s %s(путь к файлу ключа — надёжнее всего; либо вставка ключа целиком, ввод скрыт; Enter — пропустить)%s: ' "$B" "$what" "$R" "$D" "$R"
+    # эхо выключаем на всё время ввода, иначе строки многострочной вставки печатаются в терминал открытым текстом
+    old=$(stty -g </dev/tty 2>/dev/null); [ -n "$old" ] && stty -echo </dev/tty 2>/dev/null
+    if ! IFS= read -r line </dev/tty; then [ -n "$old" ] && stty "$old" </dev/tty 2>/dev/null; echo; return 1; fi
     line="${line//$'\r'/}"
-    [ -z "$line" ] && return 1
     if [[ "$line" == -----BEGIN* ]]; then
       printf '%s\n' "$line" >"$dest"
-      while IFS= read -r -s line </dev/tty; do
+      while IFS= read -r line </dev/tty; do
         line="${line//$'\r'/}"; printf '%s\n' "$line" >>"$dest"
         [[ "$line" == -----END* ]] && break
       done
-      echo; chmod 600 "$dest"
-    elif ! key_install "$line" "$dest"; then
-      echo "  ${BYLW}▲${R} файл не найден"; continue
+      chmod 600 "$dest"; ok=1
     fi
+    [ -n "$old" ] && stty "$old" </dev/tty 2>/dev/null
+    echo
+    if [ $ok -eq 0 ]; then
+      [ -z "$line" ] && return 1
+      if ! key_install "$line" "$dest"; then echo "  ${BYLW}▲${R} файл не найден"; continue; fi
+    fi
+    ok=0
     if key_valid "$dest"; then return 0; fi
     echo "  ${BRED}✖${R} ключ не читается (неверный формат или защищён паролем: такие не поддерживаются)"; rm -f "$dest"
   done
@@ -266,6 +275,7 @@ ping_line() {
   w=$(verdict_word "$l"); s=$(loss_sev "$l"); c=$(sevcol "$s")
   case "$w" in "н/д" | "нет ответа") c=$D ;; esac
   emit "  ${B}▸${R} ${label}: потери ${c}${l}%${R} (${c}${w}${R}), RTT avg ${a} мс, джиттер ${j} мс"
+  case "$key" in *">client") [ "$w" = "нет ответа" ] && emit "      ${D}клиент за NAT/CGNAT не отвечает на ICMP с серверов — это норма, а не потеря пакетов${R}" ;; esac
 }
 
 blk_extract() { awk -v t="##$2 $3 " 'index($0, t) == 1 { on = 1; next } /^##/ { on = 0 } on' "$1"; }
@@ -274,12 +284,14 @@ mtr_analyze() {
   awk '
     { loss = ""
       for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+(\.[0-9]+)?%$/) { loss = $i; host = $(i - 1); break }
-      if (loss == "") next
+      if (loss == "") { if ($0 ~ /\?\?\?/ && $0 ~ /\|--/) dark = 1; next }
+      dark = 0
       sub(/%/, "", loss); hop = $1; gsub(/[^0-9]/, "", hop)
       n++; H[n] = hop; A[n] = host; L[n] = loss + 0 }
     END {
       if (!n) { print "none|||||"; exit }
       fin = L[n]
+      if (dark) { printf "blocked|%s|||%s|%s\n", fin, L[n], A[n]; exit }
       if (fin >= 99) { printf "blocked|%s|||%s|%s\n", fin, L[n], A[n]; exit }
       j = n; while (j >= 1 && L[j] >= 2) j--
       s = j + 1
@@ -293,13 +305,27 @@ pathping_to_mtr() {
 }
 M_NAME=(); M_RES=()
 madd() { M_NAME+=("$1"); M_RES+=("$(mtr_analyze "$2")"); }
+# ложная потеря mtr: на цели потери по mtr, а ping до той же цели чистый (роутер или CGNAT режет ICMP-ответы при частых пробах)
+mtr_false_pos() {
+  local pl; pl=$(pval "$1" LOSS)
+  num_ok "$pl" && ! fgt "$pl" 99 && ! fgt "$pl" 2
+}
 mtr_line() {
-  local name="$1" label="$2" res st fin hop hip hloss last c
+  local name="$1" label="$2" res st fin hop hip hloss last
   res=$(mtr_analyze "$3"); IFS='|' read -r st fin hop hip hloss last <<<"$res"
   case "$st" in
-    loss) emit "  ${B}▸${R} ${label}: ${BRED}потери ${hloss}% с хопа ${hop} (${hip}) до цели${R} (на цели ${fin}%)" ;;
+    loss)
+      if mtr_false_pos "$name"; then
+        emit "  ${B}▸${R} ${label}: ${D}mtr показывает потери ${hloss}% с хопа ${hop}, но ping до цели чистый ($(pval "$name" LOSS)%): ложные потери (роутер или CGNAT режет ICMP-ответы), в расчёт не берутся${R}"
+      else
+        emit "  ${B}▸${R} ${label}: ${BRED}потери ${hloss}% с хопа ${hop} (${hip}) до цели${R} (на цели ${fin}%)"
+      fi ;;
     ok) emit "  ${B}▸${R} ${label}: ${GRN}потерь, которые доходят до цели, нет${R} (на цели ${fin}%)" ;;
-    blocked) emit "  ${B}▸${R} ${label}: ${D}цель не отвечает на ICMP, по маршруту судить нельзя${R}" ;;
+    blocked)
+      case "$name" in
+        *">client") emit "  ${B}▸${R} ${label}: ${D}клиент не отвечает на ICMP снаружи (NAT/CGNAT провайдера или файрвол): это норма, по маршруту судить нельзя${R}" ;;
+        *) emit "  ${B}▸${R} ${label}: ${D}цель не отвечает на ICMP, по маршруту судить нельзя${R}" ;;
+      esac ;;
     *) emit "  ${B}▸${R} ${label}: ${D}нет данных${R}" ;;
   esac
 }
@@ -364,7 +390,7 @@ f_system() {
 f_ipinfo() { curl -4 -sS -m 10 "https://ipinfo.io/${1:+$1/}json" 2>&1 | grep -E '"(ip|hostname|city|region|country|org)"' || echo "ipinfo.io не ответил"; }
 f_netinfo() {
   case $PLAT in
-    mac) ifconfig "$DEV" | head -n 12; echo; netstat -rn -f inet | head -n 20; echo; scutil --dns | grep -E 'nameserver\[|search domain' | head -n 10 ;;
+    mac) ifconfig "$DEV" | head -n 12; echo; netstat -rn -f inet | head -n 20; echo; scutil --dns | grep -E 'nameserver\[|search domain' | sed 's/^ *//' | awk '!seen[$0]++' | head -n 10 ;;
     win) { ipconfig /all; echo; route print -4; } 2>&1 | wincv | tr -d '\r' | grep -vE '^[[:space:]]*$' | head -n 90 ;;
     *) ip -br addr; echo; ip -4 route; echo; ip -d link show dev "$DEV" | sed -n 1,4p; echo; grep -vE '^[[:space:]]*(#|$)' /etc/resolv.conf ;;
   esac
@@ -375,7 +401,7 @@ f_nic() {
       ifconfig "$DEV" | grep -E 'mtu|media|status|options'
       if have wdutil && [ $IS_ROOT -eq 1 ]; then
         echo "— Wi-Fi (wdutil):"
-        wdutil info 2>/dev/null | grep -E 'SSID|RSSI|Noise|Tx Rate|Channel|PHY Mode' | head -n 10
+        wdutil info 2>/dev/null | grep -E 'SSID|RSSI|Noise|Tx Rate|Channel|PHY Mode' | grep -vE 'RSSI +: 0 dBm|Supported Channels' | head -n 10
         local r n; r=$(wdutil info 2>/dev/null | awk '/RSSI/ && $3 != 0 { print $3; exit }'); n=$(wdutil info 2>/dev/null | awk '/Noise/ { print $3; exit }')
         [ -n "$r" ] && echo "#KV rssi=$r" && echo "#KV noise=${n:-0}"
       fi
@@ -409,7 +435,11 @@ f_vpn() {
       echo "— туннельные интерфейсы:"; ip -br addr 2>/dev/null | grep -E '^(tun|tap|wg|ppp|tailscale)' || echo "  нет"
       found=$(ps -eo comm 2>/dev/null | grep -iE "$pat" | sort -u | tr '\n' ' ') ;;
   esac
-  echo "— процессы VPN/прокси: ${found:-не найдены}"
+  case $PLAT in
+    win) : ;;
+    *) echo "#KV env_proxy=$(env | grep -iE '^(https?|all|socks)_proxy=' | head -n1 | cut -d= -f1)" ;;
+  esac
+  echo "— запущенные VPN/прокси-приложения (сами по себе тесту не мешают): ${found:-не найдены}"
   echo "#KV vpn_procs=${found// /,}"
 }
 
@@ -532,9 +562,16 @@ echo "время (UTC): $(date -u '+%F %T')"
 free -m
 echo "— интерфейс $dev, MTU $(cat /sys/class/net/$dev/mtu 2>/dev/null)"
 ip -br addr show dev "$dev" 2>/dev/null
-command -v ethtool >/dev/null 2>&1 && ethtool "$dev" 2>/dev/null | grep -E 'Speed|Duplex'
+command -v ethtool >/dev/null 2>&1 && ethtool "$dev" 2>/dev/null | grep -E 'Speed|Duplex' | grep -v Unknown
 tc qdisc show dev "$dev" 2>/dev/null | head -n 2
-for k in net.ipv4.tcp_congestion_control net.core.default_qdisc net.ipv4.tcp_mtu_probing net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem; do echo "$k = $(sysctl -n $k 2>/dev/null)"; done
+qdn=$(tc qdisc show dev "$dev" 2>/dev/null | awk '{ print $2 }' | sort -u | tr '\n' ' ')
+ringc=""; ringm=""
+if command -v ethtool >/dev/null 2>&1; then
+  rg=$(ethtool -g "$dev" 2>/dev/null | awk '/^Pre-set/ { p = 1 } /^Current/ { p = 2 } /^RX:/ { if (p == 1) m = $2; if (p == 2) c = $2 } END { print c, m }')
+  ringc=${rg% *}; ringm=${rg#* }
+  [ -n "$ringc" ] && [ "$ringc" != "$rg" ] && echo "кольцо приёма NIC: сейчас $ringc, максимум $ringm"
+fi
+for k in net.ipv4.tcp_congestion_control net.core.default_qdisc net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_notsent_lowat net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem; do echo "$k = $(sysctl -n $k 2>/dev/null)"; done
 ctc=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null); ctm=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)
 [ -n "$ctc" ] && echo "conntrack:   $ctc из $ctm"
 echo "— соединения"
@@ -550,13 +587,16 @@ echo "соединения 443 (${filter}): ${1:-0} шт., RTT среднее ${
 rp=$(awk -v s="${5:-0}" -v r="${6:-0}" 'BEGIN { if (s > 0) printf "%.2f", r * 100 / s; else print "0" }')
 echo "повторно передано байт у живых соединений: ${rp}% от отправленных"
 m=$(free -m | awk '/^Mem:/ {print $2, $7}'); s=$(free -m | awk '/^Swap:/ {print $2, $3}')
-read -r a1 b1 c1 d1 e1 f1 g1 h1 _ </proc/stat
+read -r _ a1 b1 c1 d1 e1 f1 g1 h1 _ </proc/stat
 sleep 5
-read -r a2 b2 c2 d2 e2 f2 g2 h2 _ </proc/stat
-tot=$(( (a2+b2+c2+d2+e2+f2+g2+h2) - (a1+b1+c1+d1+e1+f1+g1+h1) )); st=$((h2-h1)); io=$((e2-e1))
+read -r _ a2 b2 c2 d2 e2 f2 g2 h2 _ </proc/stat
+# поля /proc/stat: user nice system idle iowait irq softirq steal
+tot=$(( (a2+b2+c2+d2+e2+f2+g2+h2) - (a1+b1+c1+d1+e1+f1+g1+h1) )); st=$((h2-h1)); io=$((e2-e1)); idl=$((d2-d1)); sq=$(( (f2+g2)-(f1+g1) ))
 stp=$(awk -v s="$st" -v t="$tot" 'BEGIN { if (t > 0) printf "%.1f", s * 100 / t; else print "0" }')
 iop=$(awk -v s="$io" -v t="$tot" 'BEGIN { if (t > 0) printf "%.1f", s * 100 / t; else print "0" }')
-echo "CPU за 5 с:  steal ${stp}% (чужая нагрузка на хосте), iowait ${iop}%"
+bzp=$(awk -v i="$idl" -v w="$io" -v t="$tot" 'BEGIN { if (t > 0) printf "%.1f", (t - i - w) * 100 / t; else print "0" }')
+sqp=$(awk -v s="$sq" -v t="$tot" 'BEGIN { if (t > 0) printf "%.1f", s * 100 / t; else print "0" }')
+echo "CPU за 5 с (в простое): занят ${bzp}% (из них softirq ${sqp}%), steal ${stp}% (чужая нагрузка на хосте), iowait ${iop}%"
 echo "— ошибки ядра (OOM, conntrack)"
 oom=$(dmesg 2>/dev/null | grep -ciE 'out of memory|oom-kill|killed process')
 ctf=$(dmesg 2>/dev/null | grep -ci 'table full')
@@ -584,6 +624,11 @@ echo "#KV swap_total=${s%% *}"
 echo "#KV swap_used=${s##* }"
 echo "#KV cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
 echo "#KV qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)"
+echo "#KV qdisc_dev=${qdn}"
+echo "#KV ring_cur=${ringc}"
+echo "#KV ring_max=${ringm}"
+echo "#KV busy=$bzp"
+echo "#KV softirq=$sqp"
 echo "#KV ct_count=${ctc:-0}"
 echo "#KV ct_max=${ctm:-0}"
 echo "#KV flows=${1:-0}"
@@ -621,20 +666,23 @@ EOS
 
 IFS= read -r -d '' R_SPEED <<'EOS'
 mb() { awk -v b="$1" 'BEGIN { printf "%.1f", b * 8 / 1000000 }'; }
-d1=$(curl -4 -s -o /dev/null -m 45 -w '%{speed_download} %{http_code}' 'https://speed.cloudflare.com/__down?bytes=26214400' 2>/dev/null)
-echo "скачивание, 1 поток (Cloudflare, 25 МБ): $(mb "${d1%% *}") Мбит/с, HTTP ${d1##* }"
+d1=$(curl -4 -s -o /dev/null -m 25 -w '%{speed_download} %{http_code}' 'https://speed.cloudflare.com/__down?bytes=104857600' 2>/dev/null)
+echo "скачивание, 1 поток (Cloudflare, до 100 МБ / 25 с): $(mb "${d1%% *}") Мбит/с, HTTP ${d1##* }"
 dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
-for i in 1 2 3 4; do ( curl -4 -s -o /dev/null -m 45 -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=26214400' >"$dir/d.$i" 2>/dev/null ) & done; wait
+pids=""
+for i in 1 2 3 4; do ( curl -4 -s -o /dev/null -m 25 -w '%{speed_download}\n' 'https://speed.cloudflare.com/__down?bytes=52428800' >"$dir/d.$i" 2>/dev/null ) & pids="$pids $!"; done; wait $pids
 s4=$(cat "$dir"/d.* | awk '{ s += $1 } END { print s + 0 }')
-echo "скачивание, 4 потока: $(mb "$s4") Мбит/с суммарно"
-u1=$(head -c 20971520 /dev/zero | curl -4 -s -o /dev/null -m 45 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{speed_upload} %{http_code}' 'https://speed.cloudflare.com/__up' 2>/dev/null)
-echo "загрузка, 1 поток (Cloudflare, 20 МБ): $(mb "${u1%% *}") Мбит/с, HTTP ${u1##* }"
+echo "скачивание, 4 потока (по 50 МБ): $(mb "$s4") Мбит/с суммарно"
+u1=$(head -c 20971520 /dev/zero 2>/dev/null | curl -4 -s -o /dev/null -m 45 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{speed_upload} %{http_code}' 'https://speed.cloudflare.com/__up' 2>/dev/null)
+u2=$(head -c 20971520 /dev/zero 2>/dev/null | curl -4 -s -o /dev/null -m 45 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{speed_upload} %{http_code}' 'https://speed.cloudflare.com/__up' 2>/dev/null)
+ub=$(awk -v a="${u1%% *}" -v b="${u2%% *}" 'BEGIN { print (a + 0 > b + 0) ? a : b }')
+echo "загрузка, 1 поток (Cloudflare, 2 замера по 20 МБ): $(mb "${u1%% *}") / $(mb "${u2%% *}") Мбит/с, HTTP ${u2##* }"
 for u in https://ya.ru https://www.google.com/generate_204 https://www.cloudflare.com/cdn-cgi/trace; do
   echo "$u: $(curl -4 -s -o /dev/null -m 10 -w 'dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} ttfb=%{time_starttransfer} код=%{http_code}' "$u" 2>/dev/null)"
 done
 echo "#KV down1=$(mb "${d1%% *}")"
 echo "#KV down4=$(mb "$s4")"
-echo "#KV up1=$(mb "${u1%% *}")"
+echo "#KV up1=$(mb "$ub")"
 EOS
 
 IFS= read -r -d '' R_BENCH <<'EOS'
@@ -643,43 +691,69 @@ get() { sed -n "s/^$1=//p" "$conf" 2>/dev/null | head -n1; }
 D=$(get DOMAIN); BIP=$(get BACKEND_IP)
 xray=$(ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | head -n1)
 if [ -z "$D" ] || [ ! -x "$xray" ]; then echo "нет данных установки RatBurrow или Xray из 3x-ui: сквозной тест пропущен"; echo "#KV skipped=1"; exit 0; fi
-tmp=$(mktemp -d); PID=""; trap '[ -n "$PID" ] && kill $PID 2>/dev/null; rm -rf "$tmp"' EXIT
-python3 - "$D" "$tmp/c.json" <<'PY' || { echo "не удалось прочитать инбаунд пользователей из базы 3x-ui"; echo "#KV skipped=1"; exit 0; }
+tmp=$(mktemp -d); PID=""; PID2=""
+trap '[ -n "$PID" ] && kill $PID 2>/dev/null; [ -n "$PID2" ] && kill $PID2 2>/dev/null; rm -rf "$tmp"' EXIT
+python3 - "$D" "$tmp/c.json" "$tmp/c2.json" <<'PY' || { echo "не удалось прочитать инбаунд пользователей из базы 3x-ui"; echo "#KV skipped=1"; exit 0; }
 import json, sqlite3, sys
-domain, out = sys.argv[1:3]
+domain, out, out2 = sys.argv[1:4]
 db = sqlite3.connect("/etc/x-ui/x-ui.db")
 st, se = db.execute("select stream_settings, settings from inbounds where port = 21443 limit 1").fetchone()
 xh = json.loads(st)["xhttpSettings"]
 uid = json.loads(se)["clients"][0]["id"]
-json.dump({"log": {"loglevel": "warning"},
-           "inbounds": [{"listen": "127.0.0.1", "port": 21483, "protocol": "socks", "settings": {"udp": False}}],
-           "outbounds": [{"protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, "id": uid, "encryption": "none"},
-                          "streamSettings": {"network": "xhttp", "security": "tls",
-                                             "tlsSettings": {"serverName": domain, "fingerprint": "chrome", "alpn": ["h2"]},
-                                             "xhttpSettings": xh}}]}, open(out, "w"))
+def cfg(lport, vport, stream):
+    return {"log": {"loglevel": "warning"},
+            "inbounds": [{"listen": "127.0.0.1", "port": lport, "protocol": "socks", "settings": {"udp": False}}],
+            "outbounds": [{"protocol": "vless", "settings": {"address": "127.0.0.1", "port": vport, "id": uid, "encryption": "none"},
+                           "streamSettings": stream}]}
+tls = {"network": "xhttp", "security": "tls", "tlsSettings": {"serverName": domain, "fingerprint": "chrome", "alpn": ["h2"]}, "xhttpSettings": xh}
+plain = {"network": "xhttp", "security": "none", "xhttpSettings": xh}
+json.dump(cfg(21483, 443, tls), open(out, "w"))
+json.dump(cfg(21484, 21443, plain), open(out2, "w"))
 PY
 "$xray" run -c "$tmp/c.json" >"$tmp/x.log" 2>&1 </dev/null &
 PID=$!
+"$xray" run -c "$tmp/c2.json" >"$tmp/x2.log" 2>&1 </dev/null &
+PID2=$!
 sleep 2
-P=socks5h://127.0.0.1:21483
 mb() { awk -v b="$1" 'BEGIN { printf "%.1f", b * 8 / 1000000 }'; }
-ip=$(curl -4 -s --max-time 25 -x "$P" https://api.ipify.org | tr -d '[:space:]')
+cdown() { curl -s -o /dev/null -m 25 -x "socks5h://127.0.0.1:$1" -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=104857600' 2>/dev/null; }
+cdown4() {
+  local i pids=""
+  for i in 1 2 3 4; do ( curl -s -o /dev/null -m 25 -x "socks5h://127.0.0.1:$1" -w '%{speed_download}\n' 'https://speed.cloudflare.com/__down?bytes=52428800' >"$tmp/d.$i" 2>/dev/null ) & pids="$pids $!"; done
+  wait $pids
+  cat "$tmp"/d.* 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; rm -f "$tmp"/d.*
+}
+cup() { head -c 20971520 /dev/zero 2>/dev/null | curl -s -o /dev/null -m 45 -x "socks5h://127.0.0.1:$1" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{speed_upload}' 'https://speed.cloudflare.com/__up' 2>/dev/null; }
+bigger() { awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { print (a + 0 > b + 0) ? a : b }'; }
+
+echo "— путь 1: через nginx (127.0.0.1:443, TLS, HTTP/2), как ходят пользователи"
+ip=$(curl -4 -s --max-time 25 -x socks5h://127.0.0.1:21483 https://api.ipify.org | tr -d '[:space:]')
 echo "выходной IP цепочки: ${ip:-нет ответа} (должен быть IP BACKEND: ${BIP:-?})"
 echo "— задержка через цепочку (google generate_204, 6 запросов)"
 for i in 1 2 3 4 5 6; do
-  curl -s -o /dev/null -m 15 -x "$P" -w '%{http_code} tcp=%{time_connect} ttfb=%{time_starttransfer} total=%{time_total}\n' https://www.google.com/generate_204
+  curl -s -o /dev/null -m 15 -x socks5h://127.0.0.1:21483 -w '%{http_code} tcp=%{time_connect} ttfb=%{time_starttransfer} total=%{time_total}\n' https://www.google.com/generate_204
   sleep 0.3
-done | tee "$tmp/lat" 
+done | tee "$tmp/lat"
 lat=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^ttfb=/) { sub(/ttfb=/, "", $i); s += $i; n++ } } END { if (n) printf "%.0f", s / n * 1000; else print 0 }' "$tmp/lat")
 code=$(tail -n 1 "$tmp/lat" | awk '{ print $1 }')
-d1=$(curl -s -o /dev/null -m 45 -x "$P" -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=26214400' 2>/dev/null)
-echo "через цепочку: скачивание, 1 поток: $(mb "${d1:-0}") Мбит/с"
-for i in 1 2 3 4; do ( curl -s -o /dev/null -m 45 -x "$P" -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=26214400' >"$tmp/d.$i" 2>/dev/null ) & done; wait $(jobs -p | grep -v "^$PID$") 2>/dev/null
-sleep 1
-s4=$(cat "$tmp"/d.* 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
-echo "через цепочку: скачивание, 4 потока: $(mb "$s4") Мбит/с суммарно"
-u1=$(head -c 20971520 /dev/zero | curl -s -o /dev/null -m 45 -x "$P" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{speed_upload}' 'https://speed.cloudflare.com/__up' 2>/dev/null)
-echo "через цепочку: загрузка, 1 поток: $(mb "${u1:-0}") Мбит/с"
+d1=$(cdown 21483)
+echo "через цепочку: скачивание, 1 поток (до 100 МБ / 25 с): $(mb "${d1:-0}") Мбит/с"
+s4=$(cdown4 21483)
+echo "через цепочку: скачивание, 4 потока (по 50 МБ): $(mb "$s4") Мбит/с суммарно"
+ua=$(cup 21483); ub=$(cup 21483); u1=$(bigger "$ua" "$ub")
+echo "через цепочку: загрузка, 1 поток (2 замера по 20 МБ): $(mb "${ua:-0}") / $(mb "${ub:-0}") Мбит/с"
+
+echo "— путь 2: напрямую в inbound 127.0.0.1:21443, минуя nginx (без TLS)"
+ip2=$(curl -4 -s --max-time 15 -x socks5h://127.0.0.1:21484 https://api.ipify.org | tr -d '[:space:]')
+if [ -n "$ip2" ]; then
+  dd1=$(cdown 21484); da=$(cup 21484); db2=$(cup 21484); du1=$(bigger "$da" "$db2")
+  echo "минуя nginx: скачивание, 1 поток: $(mb "${dd1:-0}") Мбит/с; загрузка, 1 поток (2 замера): $(mb "${da:-0}") / $(mb "${db2:-0}") Мбит/с"
+  echo "#KV dn_down1=$(mb "${dd1:-0}")"
+  echo "#KV dn_up1=$(mb "${du1:-0}")"
+else
+  echo "подключение напрямую к inbound 21443 не удалось (возможно, он принимает только TLS): сравнение с nginx пропущено"
+  echo "#KV dn_skipped=1"
+fi
 echo "#KV exit_ip=${ip}"
 echo "#KV backend_ip=${BIP}"
 echo "#KV lat_ttfb=${lat}"
@@ -687,6 +761,56 @@ echo "#KV code=${code}"
 echo "#KV down1=$(mb "${d1:-0}")"
 echo "#KV down4=$(mb "$s4")"
 echo "#KV up1=$(mb "${u1:-0}")"
+EOS
+
+IFS= read -r -d '' R_WATCH_START <<'EOS'
+# фоновый сэмплер: раз в секунду пишет счётчики CPU и тики процессов xray и nginx (до 150 с)
+f=/tmp/.st-watch
+[ -f $f.pid ] && kill "$(cat $f.pid 2>/dev/null)" 2>/dev/null
+rm -f $f.log $f.pid
+cat >$f.sh <<'SMP'
+n=0
+while [ $n -lt 150 ]; do
+  read -r _ u ni sy id w q sq st _ </proc/stat
+  xt=$(for p in $(pgrep -f 'xray-linux' 2>/dev/null); do cat /proc/$p/stat 2>/dev/null; done | awk '{ s += $14 + $15 } END { print s + 0 }')
+  nt=$(for p in $(pgrep -x nginx 2>/dev/null); do cat /proc/$p/stat 2>/dev/null; done | awk '{ s += $14 + $15 } END { print s + 0 }')
+  echo "$u $ni $sy $id $w $q $sq $st $xt $nt" >>/tmp/.st-watch.log
+  n=$((n + 1)); sleep 1
+done
+SMP
+( setsid bash $f.sh >/dev/null 2>&1 </dev/null & echo $! >$f.pid )
+EOS
+
+IFS= read -r -d '' R_WATCH_STOP <<'EOS'
+role=$1; f=/tmp/.st-watch
+[ -f $f.pid ] && kill "$(cat $f.pid 2>/dev/null)" 2>/dev/null
+cores=$(nproc 2>/dev/null || echo 1); hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+if [ ! -s $f.log ]; then echo "нет данных сэмплера"; rm -f $f.log $f.pid $f.sh; exit 0; fi
+awk -v cores="$cores" -v hz="$hz" -v role="$role" '
+  { n++; for (i = 1; i <= 10; i++) v[n, i] = $i }
+  END {
+    if (n < 7) { print "слишком короткий замер CPU"; exit }
+    for (k = 2; k <= n; k++) {
+      t = 0; for (i = 1; i <= 8; i++) t += v[k, i] - v[k - 1, i]; if (t < 1) t = 1
+      T[k] = t; I[k] = (v[k, 4] - v[k - 1, 4]) + (v[k, 5] - v[k - 1, 5])
+      US[k] = (v[k, 1] - v[k - 1, 1]) + (v[k, 2] - v[k - 1, 2]); SY[k] = v[k, 3] - v[k - 1, 3]
+      SQ[k] = (v[k, 6] - v[k - 1, 6]) + (v[k, 7] - v[k - 1, 7]); ST[k] = v[k, 8] - v[k - 1, 8]
+      X[k] = v[k, 9] - v[k - 1, 9]; G[k] = v[k, 10] - v[k - 1, 10]
+      if ((T[k] - I[k]) * 100 / T[k] >= 90) hot++
+    }
+    best = -1; bk = 0
+    for (k = 6; k <= n; k++) {
+      t = 0; b = 0; for (j = k - 4; j <= k; j++) { t += T[j]; b += T[j] - I[j] }
+      pc = b * 100 / t; if (pc > best) { best = pc; bk = k }
+    }
+    t = 0; us = 0; sy = 0; sq = 0; st = 0; xr = 0; ng = 0
+    for (j = bk - 4; j <= bk; j++) { t += T[j]; us += US[j]; sy += SY[j]; sq += SQ[j]; st += ST[j]; xr += X[j]; ng += G[j] }
+    printf "%s: пик за 5 с — CPU занят %.0f%% (user %.0f%%, system %.0f%%, softirq %.0f%%, steal %.0f%%)\n", role, best, us * 100 / t, sy * 100 / t, sq * 100 / t, st * 100 / t
+    printf "    процессы в пике: xray %.0f%% одного ядра, nginx %.0f%% одного ядра (ядер: %d)\n", xr * 100 / (5 * hz), ng * 100 / (5 * hz), cores
+    printf "    секунд с загрузкой CPU ≥90%%: %d из %d\n", hot, n - 1
+    printf "#KV cpu_peak=%.0f\n#KV cpu_xray=%.0f\n#KV cpu_nginx=%.0f\n#KV cpu_softirq=%.0f\n#KV cpu_hot=%d\n#KV cpu_secs=%d\n", best, xr * 100 / (5 * hz), ng * 100 / (5 * hz), sq * 100 / t, hot, n - 1
+  }' $f.log
+rm -f $f.log $f.pid $f.sh
 EOS
 
 IFS= read -r -d '' R_SEG <<'EOS'
@@ -722,6 +846,16 @@ xfer() {
   cat "$pfx".* 2>/dev/null | awk -v a="$t0" -v b="$t1" -v hs="$hs" '{ s += $1 } END { t = (b - a) / 1000 - hs; if (t < 0.2) t = 0.2; printf "%.1f %d %.2f\n", s * 8 / t / 1000000, s, t }'
   rm -f "$pfx".*
 }
+# если замер вышел короче 60% целевого времени, он не успел выйти из медленного старта TCP: повторяем с большим объёмом (до 3 раз)
+xfer_fit() {
+  local p=$1 dir=$2 n=$3 mb=$4 hs=$5 r t k=0
+  while :; do
+    r=$(xfer "$p" "$dir" "$n" "$mb" "$hs"); t=$(echo "$r" | awk '{ print $3 }'); k=$((k + 1))
+    if [ $k -ge 3 ] || [ "$mb" -ge 300 ] || ! awk -v t="${t:-0}" -v s="$XFER_SEC" 'BEGIN { exit !(t < s * 0.6) }'; then break; fi
+    mb=$(awk -v m="$mb" -v t="${t:-0}" -v s="$XFER_SEC" 'BEGIN { if (t < 0.3) t = 0.3; m = m * s / t * 1.1; if (m > 300) m = 300; printf "%d", m }')
+  done
+  echo "$r"
+}
 pick_mb() { awk -v r="$1" -v s="$XFER_SEC" -v n="${2:-1}" 'BEGIN { m = r / 8 * s * 1.2 / n; if (m < 4) m = 4; if (m > 300) m = 300; printf "%d", m }'; }
 res_put() { printf '%s %s\n' "$2" "$3" >>"$TMPD/res.$1"; }
 res_get() { awk -v k="$2" '$1 == k { print $2; exit }' "$TMPD/res.$1" 2>/dev/null; }
@@ -731,7 +865,7 @@ speed_path() {
   hs=$(hs_measure "$p")
   rm -f "$TMPD/res.$tag"
   for dir in down up; do
-    r=$(xfer "$p" "$dir" 1 6 "$hs"); mbps=${r%% *}
+    r=$(xfer_fit "$p" "$dir" 1 6 "$hs"); mbps=${r%% *}
     mb=$(pick_mb "${mbps:-0}" 1)
     if [ -n "$pingto" ]; then
       if [ "$PING_I" = 0.2 ] && [ $PLAT != win ]; then lp_n=$((XFER_SEC * 5)); else lp_n=$XFER_SEC; fi
@@ -750,7 +884,7 @@ speed_path() {
     fi
     if [ "$multi" = 1 ]; then
       mb4=$(pick_mb "${mbps:-0}" 4)
-      r=$(xfer "$p" "$dir" 4 "$mb4" "$hs"); mbps=${r%% *}
+      r=$(xfer_fit "$p" "$dir" 4 "$mb4" "$hs"); mbps=${r%% *}
       res_put "$tag" "$([ $dir = down ] && echo D4 || echo U4)" "$mbps"
       printf '  %-34s %8s Мбит/с   (%s МБ суммарно, %s с)\n' "$([ $dir = down ] && echo 'скачивание, 4 потока' || echo 'загрузка, 4 потока')" "$mbps" "$(awk -v b="$(echo "$r" | awk '{print $2}')" 'BEGIN { printf "%.0f", b / 1048576 }')" "$(echo "$r" | awk '{print $3}')"
     fi
@@ -786,9 +920,9 @@ ask_host "Домен relay (SNI, нужен для проверки сертиф
 echo "  ${D}Приватный ключ root нужен, чтобы заглянуть внутрь серверов по SSH (состояние, скорость relay↔backend, тест через Xray).${R}"
 if read_key "$TMPD/key.r" "Приватный ключ root для RELAY"; then
   HAVE_KEY=1
-  ask_port "SSH-порт relay" RELAY_PORT 22
+  ask_port "SSH-порт relay" RELAY_PORT 1119
   if [ -n "$BACKEND_IP" ]; then
-    ask_port "SSH-порт backend" BACKEND_PORT 22
+    ask_port "SSH-порт backend" BACKEND_PORT 1119
     while true; do
       printf '  %sSSH-ключ backend такой же, как на relay?%s %s(Enter или 1 — да, 0 — нет)%s: ' "$B" "$R" "$D" "$R"
       IFS= read -r a </dev/tty || a=1
@@ -909,12 +1043,19 @@ have curl && run "Публичный IP и провайдер клиента (AS
 run "Адреса, маршруты, DNS-серверы" "f_netinfo" "параметры интерфейса $DEV, таблица маршрутов, DNS"
 run "Сетевой интерфейс: параметры, Wi-Fi, TCP-настройки" "f_nic" "параметры интерфейса, Wi-Fi, настройки TCP"
 cp "$RT_OUT" "$TMPD/nic.out"
-run "VPN, прокси и туннели на клиенте (искажают результаты теста)" "f_vpn" "прокси, туннельные интерфейсы, процессы VPN"
+run "VPN и прокси на клиенте: включён ли VPN" "f_vpn" "маршрут до интернета, системный прокси, туннельные интерфейсы"
 cp "$RT_OUT" "$TMPD/vpn.out"
 VPN_PROCS=$(kvget "$TMPD/vpn.out" vpn_procs)
-VPN_IF=0; case "$DEV" in utun* | ipsec* | ppp* | tun* | tap* | wg*) VPN_IF=1 ;; esac
-if [ $VPN_IF -eq 1 ] || [ -n "${VPN_PROCS//,/}" ] || grep -qE 'Enable : 1|^ *[A-Za-z_]*[Pp]roxy.*=' "$TMPD/vpn.out" 2>/dev/null; then
-  emit "  ${BYLW}▲ на клиенте найден VPN/прокси (интерфейс $DEV, процессы: ${VPN_PROCS:-нет}): тест может идти через него, а не напрямую${R}"
+# VPN считается включённым, только если трафик до интернета реально идёт через туннельный интерфейс
+# или в окружении задан прокси (его использует curl). Запущенное приложение в режиме локального прокси не мешает.
+VPN_ACTIVE=0; VPN_WHY=""; VPN_KNOWN=1; VPN_IF=0
+case "$DEV" in utun* | ipsec* | ppp* | tun* | tap* | wg*) VPN_ACTIVE=1; VPN_IF=1; VPN_WHY="маршрут до интернета идёт через туннельный интерфейс $DEV" ;; esac
+VPN_ENVP=$(kvget "$TMPD/vpn.out" env_proxy)
+if [ $VPN_ACTIVE -eq 0 ] && [ -n "$VPN_ENVP" ]; then VPN_ACTIVE=1; VPN_WHY="в окружении задан прокси ($VPN_ENVP), curl идёт через него"; fi
+[ $PLAT = win ] && VPN_KNOWN=0
+if [ $VPN_KNOWN -eq 1 ]; then
+  if [ $VPN_ACTIVE -eq 1 ]; then warnm "VPN/прокси включён: ${VPN_WHY}. Тест идёт не напрямую — отключите VPN и повторите"
+  else okm "VPN не включён: трафик теста идёт напрямую через $DEV"; fi
 fi
 
 if have curl; then
@@ -990,17 +1131,25 @@ if [ $PLAT = win ]; then
     madd "client>${t%%|*}" "$TMPD/mt.${t%%|*}"; mtr_line "client>${t%%|*}" "${t%%|*}" "$TMPD/mt.${t%%|*}"
   done
 elif have mtr && { [ $PLAT != mac ] || [ $IS_ROOT -eq 1 ]; }; then
-  note "Хоп, на котором потери ≥2% не исчезают до самой цели, — место, куда направлять запрос в поддержку. Потери только на промежуточном хопе обычно ложные (роутер режет ICMP)."
-  if [ $IS_ROOT -eq 1 ]; then margs="-i 0.2 -c $MTR_COUNT"; else margs="-c 30"; fi
-  MT=("relay|$RELAY_IP")
-  [ -n "$BACKEND_IP" ] && MT+=("backend|$BACKEND_IP")
-  MT+=("yandex|77.88.8.8" "vk|vk.com" "cloudflare|1.1.1.1")
-  for t in "${MT[@]}"; do par_start "m_${t%%|*}" "${TMO:+$TMO 240 }mtr -rwn $margs ${t#*|}"; done
-  par_wait "mtr: ${#MT[@]} целей параллельно"
+  note "Хоп, на котором потери ≥2% не исчезают до самой цели, — место, куда направлять запрос в поддержку. Потери только на промежуточном хопе обычно ложные (роутер режет ICMP). Цели проверяются по очереди: одновременные mtr перегружают ICMP-лимит роутера и дают ложные потери."
+  if [ $IS_ROOT -eq 1 ]; then margs_long="-i 0.2 -c $MTR_COUNT"; margs_short="-i 0.2 -c 60"; else margs_long="-c 30"; margs_short="-c 30"; fi
+  MT=("relay|$RELAY_IP|$margs_long")
+  [ -n "$BACKEND_IP" ] && MT+=("backend|$BACKEND_IP|$margs_long")
+  MT+=("yandex|77.88.8.8|$margs_short" "vk|vk.com|$margs_short" "cloudflare|1.1.1.1|$margs_short")
+  mi=0
   for t in "${MT[@]}"; do
-    par_show "m_${t%%|*}" "Маршрут (mtr): ${t%%|*} (${t#*|})" "mtr -rwn $margs ${t#*|}"
-    madd "client>${t%%|*}" "$TMPD/par.m_${t%%|*}"; mtr_line "client>${t%%|*}" "${t%%|*}" "$TMPD/par.m_${t%%|*}"
+    mi=$((mi + 1)); mname=${t%%|*}; mrest=${t#*|}; maddr=${mrest%%|*}; margs=${mrest#*|}
+    par_start "m_$mname" "${TMO:+$TMO 240 }mtr -rwn $margs $maddr"
+    par_wait "mtr $mi из ${#MT[@]}: $mname ($maddr)"
+    par_show "m_$mname" "Маршрут (mtr): $mname ($maddr)" "mtr -rwn $margs $maddr"
+    madd "client>$mname" "$TMPD/par.m_$mname"; mtr_line "client>$mname" "$mname" "$TMPD/par.m_$mname"
   done
+  # CGNAT: в первых хопах адрес из 100.64.0.0/10
+  CGNAT=0
+  if cat "$TMPD"/par.m_* 2>/dev/null | grep -qE '\|-- +100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.'; then
+    CGNAT=1
+    emit ""; emit "  ${B}▸${R} провайдер клиента использует ${B}CGNAT${R} (в маршруте адрес из диапазона 100.64.0.0/10): внешний ICMP до клиента не доходит, а число одновременных соединений и портов у такого NAT ограничено"
+  fi
 else
   warnm "mtr недоступен: раздел пропущен"
 fi
@@ -1095,8 +1244,15 @@ fi
 if [ $RELAY_OK -eq 1 ]; then
   section "Цепочка целиком: nginx → туннель → BACKEND → интернет (временный клиент Xray на RELAY)"
   note "Тест как у chain-test, но с замером скорости. Участок клиент ↔ relay сюда не входит: он измерен выше."
-  run "Сквозной тест через Xray на RELAY" "rx rs R_BENCH" "ssh root@relay: временный xray-клиент → 127.0.0.1:443, curl через socks5"
+  rx rs R_WATCH_START >/dev/null 2>&1
+  [ $BACKEND_OK -eq 1 ] && rx bs R_WATCH_START >/dev/null 2>&1
+  run "Сквозной тест через Xray на RELAY: через nginx и напрямую в inbound" "rx rs R_BENCH" "ssh root@relay: временный xray-клиент → 127.0.0.1:443 (nginx) и → 127.0.0.1:21443 (минуя nginx), curl через socks5"
   cp "$RT_OUT" "$TMPD/bench.out"
+  rx rs R_WATCH_STOP RELAY >"$TMPD/watch.relay" 2>&1
+  [ $BACKEND_OK -eq 1 ] && rx bs R_WATCH_STOP BACKEND >"$TMPD/watch.backend" 2>&1
+  emit ""; emit "${B}▶ Загрузка CPU серверов во время сквозного теста${R}"
+  emit "${D}  \$ сэмплер /proc/stat раз в секунду на RELAY и BACKEND, самое нагруженное окно 5 с${R}"
+  for h in relay backend; do [ -s "$TMPD/watch.$h" ] && show_out "$TMPD/watch.$h"; done
 fi
 
 # ───────────────────────── 9. счётчики ─────────────────────────
@@ -1164,7 +1320,10 @@ analyze() {
   done
   if [ $refbad -gt 0 ]; then fnd 2 client "Потери ≥2% до контрольных адресов:${reflist}. Если шлюз чистый, причина дальше шлюза: магистраль или стык вашего провайдера, это не вина серверов."
   elif [ $refn -gt 0 ]; then fnd 0 client "Интернет-канал клиента исправен: потерь ≥2% до Яндекса, VK и Cloudflare нет."; fi
-  if [ $VPN_IF -eq 1 ] || [ -n "${VPN_PROCS//,/}" ]; then fnd 1 client "На клиенте работает VPN/прокси (интерфейс $DEV, процессы: ${VPN_PROCS:-нет}). Тест мог идти через него: отключите VPN и повторите."; fi
+  if [ $VPN_KNOWN -eq 1 ]; then
+    if [ $VPN_ACTIVE -eq 1 ]; then fnd 1 client "VPN/прокси включён (${VPN_WHY}). Тест шёл не напрямую: отключите VPN и повторите."
+    else fnd 0 client "VPN не включён: тест шёл напрямую через $DEV."; fi
+  fi
   local rssi noise snr sg
   rssi=$(kvn "$TMPD/nic.out" rssi); noise=$(kvn "$TMPD/nic.out" noise); sg=$(kvn "$TMPD/nic.out" signal_pct)
   if [ -n "$rssi" ]; then
@@ -1219,6 +1378,7 @@ analyze() {
   for i in "${!M_NAME[@]}"; do
     IFS='|' read -r st fin hop hip hloss last <<<"${M_RES[$i]}"
     [ "$st" = loss ] || continue
+    mtr_false_pos "${M_NAME[$i]}" && continue
     local mn="${M_NAME[$i]}" ms=c2r
     case "$mn" in
       client\>relay | client\>backend) ms=c2r ;; client\>yandex | client\>vk | client\>cloudflare) ms=client ;;
@@ -1360,6 +1520,11 @@ analyze() {
     [ -n "$oom" ] && [ "$oom" -gt 0 ] && fnd 1 $seg "$HN: в журнале ядра $oom записей OOM-killer: процессы убивались из-за нехватки памяти."
     [ -n "$ctf" ] && [ "$ctf" -gt 0 ] && fnd 2 $seg "$HN: переполнение таблицы conntrack ($ctf записей в журнале ядра): новые соединения отбрасываются."
     if [ -n "$ct" ] && [ -n "$ctm" ] && [ "$ctm" -gt 0 ] && awk -v a="$ct" -v b="$ctm" 'BEGIN { exit !(a > b * 0.8) }'; then fnd 2 $seg "$HN: таблица conntrack заполнена на $((ct * 100 / ctm))% ($ct из $ctm)."; fi
+    local qd rc rmx; qd=$(kvget "$f" qdisc_dev); rc=$(kvn "$f" ring_cur); rmx=$(kvn "$f" ring_max)
+    if [ "$cc" = bbr ] && [ -n "${qd// /}" ]; then
+      case " $qd " in *" fq "*) : ;; *) fnd 1 $seg "$HN: BBR включён, но на сетевом интерфейсе работает qdisc «${qd% }», а не fq: нет pacing в ядре, скорость на потерях и upload хуже. Исправляется в ratburrow 4.25 (применить настройки сети)." ;; esac
+    fi
+    if [ -n "$rc" ] && [ -n "$rmx" ] && [ "$rmx" -gt "$rc" ] && [ "$(gv "SV_${h}_nic" 0)" -gt 0 ]; then fnd 1 $seg "$HN: кольцо приёма сетевой карты ${rc} при максимуме ${rmx}, а за тест были потери на интерфейсе: кольцо можно увеличить (ethtool -G). Исправляется в ratburrow 4.25."; fi
     if [ -n "$cc" ] && [ "$cc" != bbr ]; then fnd 1 $seg "$HN: алгоритм перегрузки TCP «$cc», а не bbr: на каналах с потерями скорость заметно ниже."; fi
     if [ -n "$svc" ]; then fnd 2 $seg "$HN: не работают службы: ${svc}."; fi
     if [ -n "$fl" ] && [ "$fl" -gt 0 ] && [ -n "$fr" ]; then
@@ -1405,6 +1570,28 @@ analyze() {
       if [ -n "$cd4" ] && awk -v a="$cd4" -v b="$cd1" 'BEGIN { exit !(a > b * 1.8 && a - b > 10) }'; then fnd 1 chain "Один поток через цепочку (${cd1} Мбит/с) в разы медленнее четырёх (${cd4}): одиночное соединение упирается в потери или окно на участке relay ↔ backend."; fi
       fnd 0 chain "Через цепочку с relay: скачивание ${cd1} Мбит/с (1 поток), ${cd4:-?} Мбит/с (4 потока), загрузка ${cu1:-?} Мбит/с."
     fi
+    # асимметрия загрузки и локализация узкого места
+    local dn_d dn_u raw_up
+    dn_d=$(kvn "$TMPD/bench.out" dn_down1); dn_u=$(kvn "$TMPD/bench.out" dn_up1); raw_up=$(res_get r2b S)
+    if [ -n "$cd1" ] && [ -n "$cu1" ] && awk -v d="$cd1" -v u="$cu1" 'BEGIN { exit !(d > 20 && u < d * 0.4) }'; then
+      fnd 1 chain "Загрузка через цепочку (${cu1} Мбит/с) в $(fdiv "$cd1" "$cu1") раза ниже скачивания (${cd1})."
+      if [ -n "$dn_u" ]; then
+        if awk -v a="$dn_u" -v b="$cu1" 'BEGIN { exit !(a > b * 1.5 && a - b > 10) }'; then fnd 1 chain "Минуя nginx загрузка ${dn_u} Мбит/с, через nginx ${cu1}: узкое место в nginx (буферы или окна HTTP/2 для stream-up, один worker на 1 ядре)."
+        else fnd 1 chain "Загрузка ${dn_u} Мбит/с и напрямую в Xray, без nginx: nginx не виноват, ограничение в Xray, туннеле relay ↔ backend или на backend."; fi
+      fi
+      if [ -n "$raw_up" ] && awk -v a="$raw_up" -v b="$cu1" 'BEGIN { exit !(a > b * 2) }'; then fnd 1 chain "Сырой канал relay → backend даёт ${raw_up} Мбит/с, а через Xray-туннель ${cu1}: потери скорости в программном слое (Xray, мост, CPU), а не в сети."; fi
+    fi
+    # CPU серверов во время теста
+    local wh wp wx wn wq wt wc
+    for wh in relay backend; do
+      [ -s "$TMPD/watch.$wh" ] || continue
+      wp=$(kvn "$TMPD/watch.$wh" cpu_peak); wx=$(kvn "$TMPD/watch.$wh" cpu_xray); wn=$(kvn "$TMPD/watch.$wh" cpu_nginx); wq=$(kvn "$TMPD/watch.$wh" cpu_softirq); wt=$(kvn "$TMPD/watch.$wh" cpu_hot); wc=$(kvn "$TMPD/watch.$wh" cpu_secs)
+      [ -n "$wp" ] || continue
+      local WS=rhost WN=RELAY; [ $wh = backend ] && { WS=bhost; WN=BACKEND; }
+      if [ "$wp" -ge 90 ]; then fnd 2 $WS "$WN: во время сквозного теста CPU упирается в предел (пик ${wp}%, ≥90% в течение ${wt} с из ${wc}; xray ${wx:-?}% ядра, nginx ${wn:-?}%, softirq ${wq:-?}%): на этом сервере скорость ограничена процессором."
+      elif [ "$wp" -ge 70 ]; then fnd 1 $WS "$WN: во время сквозного теста CPU занят до ${wp}% (xray ${wx:-?}% ядра, nginx ${wn:-?}%): запас небольшой."
+      else fnd 0 $WS "$WN: CPU во время сквозного теста не упирается в предел (пик ${wp}%)."; fi
+    done
   fi
 }
 for h in relay backend; do
@@ -1423,7 +1610,7 @@ analyze
 
 # ───────────────────────── итог ─────────────────────────
 emit ""
-emit "${B}${CYN}━━ ИТОГ: speedtest.sh $ST_VERSION ━━${R}"
+emit "${B}$(hl "━━ ИТОГ: speedtest.sh $ST_VERSION ━━")${R}"
 emit "  клиент: ${B}${PUB_IP}${R} ($(hostname)), интерфейс $DEV, шлюз ${GW:-нет}"
 emit "  relay:  ${RELAY_IP}   backend: ${BACKEND_IP:-не указан}   домен: ${DOMAIN:-не указан}"
 emit "  время:  $(date -u '+%F %T') UTC, тест шёл $((SECONDS - T_START)) с"
