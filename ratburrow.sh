@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.23"
+RB_VERSION="4.24"
 NAME="RatBurrow"
 
 set -u
@@ -22,10 +22,10 @@ CHAIN_TUNNEL_PORT=21444   # 127.0.0.1: инбаунд туннеля, к кот�
 SELFTEST_PORT=21481       # 127.0.0.1: временный клиент для проверки цепочки
 XRAY_VER="${XRAY_VER:-26.10.31}"   # закреплённая версия Xray для моста BACKEND (проверена; меняется пунктом меню «Обновить Xray»)
 XUI_VER="${XUI_VER:-v3.11.0}"       # закреплённая версия панели 3x-ui для новой установки
-XMUX_CONNECTIONS="${XMUX_CONNECTIONS:-2}"   # xmux maxConnections пользовательского инбаунда: сколько TCP-соединений клиент держит к RELAY (1-16); задаётся при установке: XMUX_CONNECTIONS=6 bash ratburrow.sh
+XMUX_CONNECTIONS="${XMUX_CONNECTIONS:-4}"   # xmux maxConnections пользовательского инбаунда: сколько TCP-соединений клиент держит к RELAY (1-16). 4: параллельные загрузки на пути с потерями быстрее, чем при 2; больше — заметнее число соединений. Задаётся при установке: XMUX_CONNECTIONS=8 bash ratburrow.sh
 XMUX_BAD=""
-case "$XMUX_CONNECTIONS" in ''|*[!0-9]*) XMUX_BAD="$XMUX_CONNECTIONS"; XMUX_CONNECTIONS=2 ;; esac
-if [ "$XMUX_CONNECTIONS" -lt 1 ] || [ "$XMUX_CONNECTIONS" -gt 16 ]; then XMUX_BAD="$XMUX_CONNECTIONS"; XMUX_CONNECTIONS=2; fi
+case "$XMUX_CONNECTIONS" in ''|*[!0-9]*) XMUX_BAD="$XMUX_CONNECTIONS"; XMUX_CONNECTIONS=4 ;; esac
+if [ "$XMUX_CONNECTIONS" -lt 1 ] || [ "$XMUX_CONNECTIONS" -gt 16 ]; then XMUX_BAD="$XMUX_CONNECTIONS"; XMUX_CONNECTIONS=4; fi
 export XMUX_CONNECTIONS
 TOTAL=12
 STEP=0
@@ -173,9 +173,12 @@ step_logline() {  # step_logline СМЕЩЕНИЕ_ЛОГА
   local sz
   sz=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
   [ "$sz" -gt "$1" ] || return 0
-  tail -c 4096 "$LOG" 2>/dev/null | tr '\r\000' '\n\n' | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' \
-    | grep -v '^[[:space:]]*$' | tail -n1 \
-    | sed -E 's/Waiting for cache lock: Could not get lock ([^ ]+)\. It is held by process ([0-9]+) \(([^)]*)\).*/Ожидание блокировки apt — её держит процесс \2 (\3)/'
+  # tail -c режет по байтам и оставляет обрывок UTF-8; certbot и apt пишут и нетекстовые байты. Без iconv -c и grep -a
+  # grep печатал «binary file matches» прямо в строку спиннера (по строке на каждый тик), и блок «плыл» вниз по экрану
+  tail -c 4096 "$LOG" 2>/dev/null | tr '\r\000' '\n\n' | { iconv -c -f UTF-8 -t UTF-8 2>/dev/null || cat; } \
+    | LC_ALL=C sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | LC_ALL=C tr -d '\001-\010\013\014\016-\037\177' \
+    | LC_ALL=C grep -a -v '^[[:space:]]*$' 2>/dev/null | tail -n1 \
+    | LC_ALL=C sed -E 's/Waiting for cache lock: Could not get lock ([^ ]+)\. It is held by process ([0-9]+) \(([^)]*)\).*/Ожидание блокировки apt — её держит процесс \2 (\3)/'
 }
 
 # Собирает строку INFO. Вызывается из step_run и использует его локальные переменные
@@ -191,35 +194,96 @@ step_info() {  # step_info PID ФАЙЛ_СТАТУСА СМЕЩЕНИЕ_ЛОГА
   [ -n "$proc" ] && INFO="${INFO:+$INFO · }$(proc_hint "$proc")"
   idle=$((SECONDS - lastchg))
   if [ "$idle" -ge 30 ]; then INFO="${INFO:+$INFO · }нет новых сообщений ${idle}с, процесс выполняется"; fi
+  INFO=${INFO//[[:cntrl:]]/ }
 }
 
 # ───────────────────────── выполнение шагов с анимацией ─────────────────────────
-# Строка 1: спиннер + название + время. Строка 2: что происходит прямо сейчас
-# (прогресс apt, текущий пакет, активный процесс, ожидание блокировки).
-# Без терминала (лог/pipe) раз в минуту печатается строка-«пульс».
-step_run() {  # step_run [-s] "Описание" команда args...   (-s: при ошибке только предупреждение)
-  local soft=0
-  if [ "${1:-}" = "-s" ]; then soft=1; shift; fi
+# Блок спиннера: название шага + время (до 2 строк) и «что происходит прямо сейчас» (до 2 строк: прогресс apt,
+# текущий пакет, активный процесс, ожидание блокировки). Длинный текст переносится по словам на ширину терминала
+# и обрезается «…» только после второй строки. Без терминала (лог/pipe) раз в минуту печатается строка-«пульс».
+# step_run -q: только строка названия (для шагов, где «что происходит сейчас» ничего не добавляет: сертификат, ufw).
+term_cols() {  # ширина терминала. tput cols внутри $(...) видит не терминал, а канал, и возвращает 80, поэтому спрашиваем сам терминал
+  local c
+  c=$(stty size </dev/tty 2>/dev/null | awk '{ print $2 }')
+  case "$c" in ''|*[!0-9]*|0) c=$(stty size <&2 2>/dev/null | awk '{ print $2 }') ;; esac
+  case "$c" in ''|*[!0-9]*|0) c=${COLUMNS:-} ;; esac
+  case "$c" in ''|*[!0-9]*|0) c=$(tput cols 2>/dev/null) ;; esac
+  case "$c" in ''|*[!0-9]*|0) c=80 ;; esac
+  [ "$c" -ge 40 ] || c=80
+  echo "$c"
+}
+
+# Делит текст на строки не длиннее W символов (по пробелам), не больше MAXN строк; хвост заменяется на «…». Результат — WRAP_LINES
+WRAP_LINES=()
+wrap_text() {  # wrap_text "текст" ширина макс_строк
+  local s="$1" w="$2" max="$3" n=0 cut
+  WRAP_LINES=()
+  [ "$w" -ge 20 ] || w=20
+  while [ -n "$s" ]; do
+    n=$((n + 1))
+    if [ "${#s}" -le "$w" ]; then WRAP_LINES+=("$s"); break; fi
+    if [ "$n" -ge "$max" ]; then WRAP_LINES+=("${s:0:$((w - 1))}…"); break; fi
+    cut=${s:0:$w}
+    case "$cut" in *" "*) cut=${cut% *} ;; esac
+    [ -n "$cut" ] || cut=${s:0:$w}
+    WRAP_LINES+=("$cut")
+    s=${s:${#cut}}; s=${s# }
+  done
+}
+
+# Рисует блок спиннера и возвращает курсор в его начало. Использует локальные переменные step_run
+# (label, t0, i, cols, quiet) и глобальную INFO — так работает динамическая область видимости bash.
+draw_block() {
+  local el=$((SECONDS - t0)) k last total=0 out="" line pre suf
+  wrap_text "$label (${el}с)" $((cols - 6)) 2
+  last=$((${#WRAP_LINES[@]} - 1))
+  for k in "${!WRAP_LINES[@]}"; do
+    line=${WRAP_LINES[$k]}
+    if [ "$k" -eq "$last" ] && [[ "$line" == *" ("*"с)" ]]; then
+      pre=${line% (*}; suf=${line##* (}
+      line="${pre}${R}${DIM} (${suf}${R}"
+    fi
+    if [ "$k" -eq 0 ]; then out+="  ${CYN}${SPIN[i % 10]}${R} ${line}"; else out+="    ${line}"; fi
+    out+=$'\033[K\n'; total=$((total + 1))
+  done
+  if [ "$quiet" -eq 0 ] && [ -n "$INFO" ]; then
+    wrap_text "$INFO" $((cols - 8)) 2
+    for k in "${!WRAP_LINES[@]}"; do
+      if [ "$k" -eq 0 ]; then out+="    ${DIM}↳ ${WRAP_LINES[$k]}${R}"; else out+="      ${DIM}${WRAP_LINES[$k]}${R}"; fi
+      out+=$'\033[K\n'; total=$((total + 1))
+    done
+  fi
+  out=${out%$'\n'}                      # последняя строка без перевода строки: курсор остаётся на ней
+  printf '\r%s\033[J' "$out"            # \033[J стирает хвост прошлого кадра, если блок стал короче
+  [ "$total" -gt 1 ] && printf '\033[%dA' $((total - 1))
+  printf '\r'
+}
+
+step_run() {  # step_run [-s] [-q] "Описание" команда args...   (-s: при ошибке только предупреждение; -q: одна строка без «что происходит сейчас»)
+  local soft=0 quiet=0
+  while [ "${1:-}" = "-s" ] || [ "${1:-}" = "-q" ]; do
+    if [ "$1" = "-s" ]; then soft=1; else quiet=1; fi
+    shift
+  done
   local label="$1"
   shift
-  local t0=$SECONDS pid rc i=0 clr="" tty=0 sf off cols lab
+  local t0=$SECONDS pid rc i=0 clr="" tty=0 sf off cols
   local lastsig="" lastchg=$SECONDS proc="" tick=0
-  if [ -t 1 ]; then tty=1; clr=$'\r\033[2K\n\033[2K\033[A\r'; fi
+  INFO=""
+  if [ -t 1 ]; then tty=1; clr=$'\r\033[J'; fi
   sf=$(mktemp 2>/dev/null) || sf=/dev/null
   off=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
-  cols=$(tput cols 2>/dev/null || echo 80)
-  lab=${label:0:$((cols - 14))}
+  cols=$(term_cols)
   ( export STEP_STATUS_FILE="$sf"; "$@" ) </dev/null >>"$LOG" 2>&1 &
   pid=$!
   if [ $tty -eq 1 ]; then
     while kill -0 "$pid" 2>/dev/null; do
       if [ $((i % 10)) -eq 0 ]; then
-        step_info "$pid" "$sf" "$off"
+        [ $quiet -eq 1 ] || step_info "$pid" "$sf" "$off"
         tick=$((tick + 1))
+        cols=$(term_cols)   # окно можно растянуть во время установки
       fi
-      printf '\r  %s%s%s %s %s(%ds)%s\033[K\n    %s↳ %s%s\033[K\033[A' \
-        "$CYN" "${SPIN[i % 10]}" "$R" "$lab" "$DIM" $((SECONDS - t0)) "$R" \
-        "$DIM" "${INFO:0:$((cols - 8))}" "$R"
+      draw_block
       i=$((i + 1))
       sleep 0.1
     done
@@ -238,7 +302,7 @@ step_run() {  # step_run [-s] "Описание" команда args...   (-s: �
   rc=$?
   [ "$sf" != /dev/null ] && rm -f "$sf"
   INFO=""
-  # очистка строк спиннера и итог — одним printf, чтобы ничто не вклинилось между ними
+  # очистка блока спиннера и итог — одним printf, чтобы ничто не вклинилось между ними
   if [ $rc -eq 0 ]; then
     printf '%s  %s✔%s %s %s(%dс)%s\n' "$clr" "$GRN" "$R" "$label" "$DIM" $((SECONDS - t0)) "$R"
   elif [ $soft -eq 1 ]; then
@@ -1233,7 +1297,7 @@ run_install() {
   CERT_OK=0
   if [ "$DNS_OK" -ne 0 ]; then warn "DNS не подтверждён — попытка выпуска может не удаться"; fi
   while true; do
-    if step_run "certbot --webroot для $DOMAIN" lscript "$TMPD/cert.sh" "$DOMAIN" "$EMAIL"; then CERT_OK=1; break; fi
+    if step_run -q "Выпуск сертификата Let's Encrypt для $DOMAIN (certbot)" lscript "$TMPD/cert.sh" "$DOMAIN" "$EMAIL"; then CERT_OK=1; break; fi
     warn "не удалось выпустить сертификат (DNS ещё не разошёлся? порт 80 недоступен?)"
     confirm "Повторить?" || break
   done
@@ -1250,11 +1314,11 @@ run_install() {
   chain_load || die "3x-ui не вернул идентификаторы инбаундов (см. лог)"
   save_conf
   step_run "nginx: сертификат, секретные пути, «живые» эндпоинты, автопродление (панель: $([ $HIDE_PANEL -eq 1 ] && echo скрыта || echo опубликована))" python3 "$TMPD/nginx-final.py" "$DOMAIN" "$xw" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" "$HIDE_PANEL" "$VER_PATH" || die "не удалось включить финальный конфиг nginx"
-  step_run "nginx: возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 1 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
+  step_run "nginx: возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 2 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
   step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
   /usr/local/bin/sync-sub-path >>"$LOG" 2>&1 || true
-  step_run "3x-ui: журнал доступа и DNS-журнал Xray отключены" python3 "$TMPD/relay-harden.py" || warn "журналы Xray не отключены (см. лог)"
-  step_run "Параметры отправки в инбаунде пользователей (POST 1,2–2 МБ, пауза 8–14 мс)" python3 "$TMPD/speed-tune.py" apply || warn "параметры отправки не заданы (см. лог)"
+  step_run "3x-ui: журналы Xray отключены, буфер соединения Xray уменьшен под объём памяти" python3 "$TMPD/relay-harden.py" || warn "журналы и буфер Xray не изменены (см. лог)"
+  step_run "Режим stream-up в инбаунде пользователей (параметры packet-up не нужны)" python3 "$TMPD/speed-tune.py" apply || warn "режим инбаунда пользователей не проверен (см. лог)"
   step_run "Перезапуск 3x-ui (применение маршрутизации)" bash -c 'systemctl restart x-ui && sleep 4 && systemctl is-active --quiet x-ui' || warn "x-ui не перезапустился"
   step_run "chain-health, автотест после перезагрузки, проверка сертификата, счётчик соединений" lscript "$TMPD/health-relay.sh" "$VER_PATH" || warn "chain-health установлен не полностью (см. лог)"
   install -m 755 "$TMPD/failclosed.py" /usr/local/bin/chain-failclosed
@@ -1306,7 +1370,7 @@ run_install() {
 
   # [12] firewall BACKEND и итог
   section "BACKEND: firewall и итог"
-  step_run "ufw: SSH сохранён, все остальные входящие закрыты" rscript "$TMPD/ufw-backend.sh" || warn "firewall BACKEND не настроен (см. лог)"
+  step_run -q "ufw: SSH сохранён, все остальные входящие закрыты" rscript "$TMPD/ufw-backend.sh" || warn "firewall BACKEND не настроен (см. лог)"
   if [ $CHECK_FAIL -eq 1 ]; then write_marker "check-failed"; else write_marker "done"; fi
   ok "настройки сохранены: $CONF_FILE, метка установки: $MARKER_FILE"
 
@@ -1403,8 +1467,8 @@ run_component_update() {
   thin
   info "RELAY: chain-health запоминает версию Xray в метке (в том числе после обновления через панель 3x-ui); с BACKEND версия сверяется только при запуске скрипта; изменения — в журнале сбоев"
   info "BACKEND: сторож запоминает версию Xray моста; при запуске скрипта RELAY спрашивает её по тому же ограниченному SSH-ключу (команда «версия»)"
-  info "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY); в инбаунде пользователей задаются параметры отправки (POST 1,2–2 МБ, пауза 8–14 мс), клиенты получают их с подпиской — при неудачной проверке всё возвращается"
-  info "RELAY: nginx перезапустится с MALLOC_* (иначе память воркера раздувается до сотен МБ из-за фрагментации heap) и окном HTTP/2 1 МБ вместо 4 МБ: соединения оборвутся на несколько секунд"
+  info "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY); инбаунд пользователей переводится на stream-up (как туннель), параметры packet-up убираются; клиенты получают режим с подпиской — при неудачной проверке всё возвращается"
+  info "RELAY: nginx перезапустится с MALLOC_* (иначе память воркера раздувается до сотен МБ из-за фрагментации heap) и окном HTTP/2 2 МБ на поток (вместо 4 МБ), кадрами 16 КБ и буфером чтения 64 КБ для XHTTP: соединения оборвутся на несколько секунд"
   info "RELAY и BACKEND: zram-своп, потолок TCP-памяти и размеров сокетных буферов, защита x-ui, Xray и моста от OOM с автоперезапуском (лимиты и earlyoom версии 4.16 убираются); в инбаунде пользователей сервер буферизует не более 12 POST вне очереди вместо 30"
   info "пользователи, пути клиентов, подписка и сертификат не меняются; 3x-ui перезапустится один раз (потоки оборвутся на несколько секунд, мост переподключится сам)"
   confirm "Обновить компоненты?" || { echo "  Отменено."; return 0; }
@@ -1415,7 +1479,7 @@ run_component_update() {
   section "Журнал сбоев и версии Xray на RELAY"
   step_run "Журнал сбоев на RELAY и BACKEND (записи «ИНФО»)" install_incident_log || die "журнал сбоев не обновлён (см. лог)"
   step_run "RELAY: chain-health (версия Xray, сверка с BACKEND)" lscript "$TMPD/health-relay.sh" "$VER_PATH" || die "RELAY не обновлён (см. лог)"
-  step_run "RELAY: nginx — возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 1 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
+  step_run "RELAY: nginx — возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 2 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
   step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
   step_run "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY)" install -m 755 "$TMPD/speedtest.py" /usr/local/bin/chain-speedtest || warn "chain-speedtest не установлен"
   section "BACKEND"
@@ -1423,7 +1487,8 @@ run_component_update() {
   step_run "Сторож моста (запоминает версию Xray) и команда «версия» для RELAY" rscript "$TMPD/watchdog-install.sh" || die "BACKEND не обновлён (см. лог)"
   step_run "BACKEND: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск); мост перезапустится" rscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти на BACKEND применены не полностью (см. лог)"
   section "Скорость отправки"
-  step_run "Параметры отправки в инбаунде пользователей: применение и проверка (при неудаче откат)" apply_speed_tuning || warn "параметры отправки не применены (подробности в логе); остальное обновлено"
+  step_run "RELAY: журналы Xray и буфер соединения в 3x-ui (перезапуск x-ui, если шаблон изменился)" apply_relay_harden || warn "журналы и буфер Xray не изменены (см. лог)"
+  step_run "Режим stream-up в инбаунде пользователей: применение и проверка (при неудаче откат)" apply_speed_tuning || warn "режим stream-up не применён (подробности в логе); остальное обновлено"
   step_run "RELAY: снятие лимитов версии 4.16 (перезапуск x-ui, если они ещё действуют), очистка дискового свопа" lscript "$TMPD/mem-tune.sh" activate || warn "лимиты памяти не активированы (см. лог)"
   section "Метка установки"
   step_run "Версии Xray и версия компонентов записаны в метку на RELAY и BACKEND" component_markers || warn "метка обновлена не полностью"
@@ -1495,7 +1560,21 @@ startup_checks() {
   xray_notice
 }
 
-# Параметры отправки (POST 1,2–2 МБ, пауза 8–14 мс) в инбаунде пользователей: применение, перезапуск x-ui, проверка (скорость и сквозная проверка),
+# Журналы Xray и буфер соединения в шаблоне 3x-ui: x-ui перезапускается только если шаблон изменился
+apply_relay_harden() {
+  local out i
+  out=$(python3 "$TMPD/relay-harden.py" 2>>"$LOG") || { echo "$out"; return 1; }
+  echo "$out"
+  case "$out" in
+    *"нужен перезапуск"*)
+      systemctl restart x-ui
+      for i in $(seq 1 20); do systemctl is-active --quiet x-ui && break; sleep 2; done
+      wait_bridge || true ;;
+  esac
+  return 0
+}
+
+# Режим stream-up в инбаунде пользователей (параметры packet-up убираются): применение, перезапуск x-ui, проверка (скорость и сквозная проверка),
 # откат при неудаче. Серверу значения нужны, чтобы принимать крупные POST, клиентам они приходят с подпиской.
 apply_speed_tuning() {
   local out rc=0 i
@@ -1516,7 +1595,7 @@ apply_speed_tuning() {
     python3 "$TMPD/speed-tune.py" revert >>"$LOG" 2>&1 || true
     systemctl restart x-ui
     for i in $(seq 1 20); do systemctl is-active --quiet x-ui && break; sleep 2; done
-    /usr/local/bin/chain-incident "скорость" "изменение параметров отправки отменено" "проверка после изменения не прошла, возвращены прежние значения" >/dev/null 2>&1 || true
+    /usr/local/bin/chain-incident "скорость" "перевод на stream-up отменён" "проверка после изменения не прошла, возвращены прежние значения" >/dev/null 2>&1 || true
     echo "возвращены прежние значения"
     return 1
   fi
@@ -1812,7 +1891,7 @@ main() {
 
   preflight
   load_parts
-  [ -z "$XMUX_BAD" ] || warn "XMUX_CONNECTIONS=$XMUX_BAD вне диапазона 1-16: использую 2"
+  [ -z "$XMUX_BAD" ] || warn "XMUX_CONNECTIONS=$XMUX_BAD вне диапазона 1-16: использую 4"
   refresh_marker_status
   show_marks
   startup_checks

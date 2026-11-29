@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.23"
+RB_PART_VERSION="4.24"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -196,7 +196,17 @@ EOT
 systemctl daemon-reload
 F=/etc/nginx/conf.d/chain-limit.conf
 if [ -f "$F" ]; then
-  sed -i 's/^http2_body_preread_size .*/http2_body_preread_size 1m;/; s/, 4m около 65 МБ\/с (замер на стенде)/, 1m около 16 МБ\/с (4m расходовали память nginx)/' "$F"
+  # параметры пропускной способности XHTTP (stream-up): те же, что nginx-final.py пишет при установке; прежние строки заменяются
+  sed -i '/^# Пропускная способность XHTTP/d; /^# окно приёма/d; /^# размер кадров ответа HTTP\/2/d; /^# буфер чтения ответа Xray/d; /^http2_body_preread_size /d; /^http2_chunk_size /d; /^grpc_buffer_size /d' "$F"
+  cat >> "$F" <<'EOT2'
+# Пропускная способность XHTTP (stream-up) через HTTP/2.
+# окно приёма на поток (по умолчанию 64k): скорость одного потока вверх ≈ окно / RTT: при 60 мс 64k даёт около 1 МБ/с, 1m около 16 МБ/с, 2m около 32 МБ/с (4m расходовали память nginx: фрагментация heap; с MALLOC_* в юните 2m безопасно)
+http2_body_preread_size 2m;
+# размер кадров ответа HTTP/2 (по умолчанию 8k): клиенты принимают кадры до 16k, меньше кадров — меньше нагрузка на процессор при скачивании
+http2_chunk_size 16k;
+# буфер чтения ответа Xray (по умолчанию 4–8k): крупнее — меньше системных вызовов при высокой скорости
+grpc_buffer_size 64k;
+EOT2
   # оборванные клиентами соединения закрываются сразу, без ожидания FIN: буферы освобождаются быстрее
   grep -q '^reset_timedout_connection' "$F" || echo 'reset_timedout_connection on;' >> "$F"
 fi
@@ -979,8 +989,13 @@ open("/etc/nginx/snippets/chain-headers.conf", "w").write(
     'add_header X-Request-ID $request_id always;\n')
 open("/etc/nginx/conf.d/chain-limit.conf", "w").write(
     "limit_req_zone $binary_remote_addr zone=chain_site:10m rate=10r/s;\nlimit_req_status 429;\n"
-    "# окно приёма HTTP/2 на поток (по умолчанию 64k): скорость одного потока ≈ окно / RTT: при 60 мс 64k даёт около 1 МБ/с, 1m около 16 МБ/с (4m расходовали память nginx: фрагментация heap)\n"
-    "http2_body_preread_size 1m;\n"
+    "# Пропускная способность XHTTP (stream-up) через HTTP/2.\n"
+    "# окно приёма на поток (по умолчанию 64k): скорость одного потока вверх ≈ окно / RTT: при 60 мс 64k даёт около 1 МБ/с, 1m около 16 МБ/с, 2m около 32 МБ/с (4m расходовали память nginx: фрагментация heap; с MALLOC_* в юните 2m безопасно)\n"
+    "http2_body_preread_size 2m;\n"
+    "# размер кадров ответа HTTP/2 (по умолчанию 8k): клиенты принимают кадры до 16k, меньше кадров — меньше нагрузка на процессор при скачивании\n"
+    "http2_chunk_size 16k;\n"
+    "# буфер чтения ответа Xray (по умолчанию 4–8k): крупнее — меньше системных вызовов при высокой скорости\n"
+    "grpc_buffer_size 64k;\n"
     "keepalive_requests 100000;\n")
 if not os.path.exists("/etc/nginx/chain-backend.conf"):
     open("/etc/nginx/chain-backend.conf", "w").write(
@@ -1173,18 +1188,20 @@ def api(path, body=None, form=None, method=None):
 
 
 def stream(path, ext=None, obfs=False, xmux=False, mode=None):
-    # пользователям — packet-up (параллельные HTTP-запросы: высокая скорость загрузки и устойчивость при больших файлах)
-    xh = {"path": "/" + path + "/", "host": domain, "mode": mode or ("packet-up" if xmux else "auto"), "xPaddingBytes": "100-1000"}
+    # и пользователям, и туннелю — stream-up: один длинный POST на поток, без нарезки на пакеты. Загрузка крупных файлов устойчивее,
+    # сервер не копит POST в памяти. scMaxEachPostBytes, scMinPostsIntervalMs и scMaxBufferedPosts относятся только к packet-up и не задаются
+    xh = {"path": "/" + path + "/", "host": domain, "mode": mode or "stream-up", "xPaddingBytes": "100-1000"}
     if obfs:
         # padding-обфускация: оба конца (RELAY и мост) наши, поэтому клиентские приложения не затрагиваются
         xh.update({"xPaddingObfsMode": True, "xPaddingKey": "_dc", "xPaddingHeader": "X-Cache", "xPaddingMethod": "tokenish"})
     if xmux:
-        # ротация соединений у клиентов (попадает в ссылку подписки через extra).
+        # ротация соединений у клиентов (попадает в ссылку подписки через extra). XMUX не отключаем: без него Xray всё равно берёт свои значения
+        # по умолчанию (повторное использование соединений остаётся), а наши hMax*/keepalive задают привычный для браузера ритм смены соединений.
+        # maxConnections — сколько TCP-соединений клиент держит к RELAY: на пути с потерями каждое соединение ограничено по скорости само по себе,
+        # поэтому параллельные загрузки (несколько файлов сразу) идут быстрее при 4 соединениях, чем при 2
         # hKeepAlivePeriod: через столько секунд клиент проверяет «зависшее» соединение (+15 с ожидания ответа),
         # то есть это и есть время до восстановления после обрыва: не увеличивать
-        xh["xmux"] = {"maxConnections": int(os.environ.get("XMUX_CONNECTIONS", "2")), "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 20}
-        xh["scMaxEachPostBytes"] = "1200000-2000000"   # размер POST (серверу нужен лимит не меньше, иначе крупные POST отвергаются)
-        xh["scMinPostsIntervalMs"] = "8-14"            # пауза между POST: 30 мс по умолчанию ограничивает отдачу примерно 200 Мбит/с
+        xh["xmux"] = {"maxConnections": int(os.environ.get("XMUX_CONNECTIONS", "4")), "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 20}
     s = {"network": "xhttp", "security": "none", "xhttpSettings": xh}
     if ext:
         s["externalProxy"] = ext
@@ -1418,6 +1435,14 @@ for fam, flag, plen in (("inet", "-4", 32), ("inet6", "-6", 128)):
     out = subprocess.run(["ip", "-o", flag, "addr", "show", "scope", "global"], capture_output=True, text=True).stdout
     own += ["%s/%d" % (m.group(1), plen) for m in re.finditer(r"\b%s\s+([0-9a-fA-F:.]+)/\d+" % fam, out)]
 cfg["outbounds"][1]["settings"]["finalRules"][0]["ip"] += own
+# буфер соединения Xray (по умолчанию 512 КБ на соединение в каждую сторону): на малой ОЗУ меньше, см. relay-harden.py
+try:
+    mem_mb = int([l for l in open("/proc/meminfo") if l.startswith("MemTotal:")][0].split()[1]) // 1024
+except Exception:
+    mem_mb = 0
+buf = 128 if 0 < mem_mb <= 1536 else (256 if 0 < mem_mb <= 4096 else 0)
+if buf:
+    cfg["policy"] = {"levels": {"0": {"bufferSize": buf}}}
 json.dump(cfg, open("/etc/chain-bridge/config.json", "w"), indent=2)
 PY
 chown -R root:chainbridge /etc/chain-bridge
@@ -2240,8 +2265,11 @@ __CHAIN_EOF_XRAY_UPDATE_RELAY_SH__
 
   cat > "$D/relay-harden.py" <<'__CHAIN_EOF_RELAY_HARDEN_PY__'
 #!/usr/bin/env python3
-# Отключает журнал доступа и DNS-журнал Xray в шаблоне 3x-ui, чтобы на RELAY не копились адреса назначения пользователей.
-# Меняет только log.access и log.dnsLog в шаблоне xrayTemplateConfig. Перед правкой делает копию базы. Код возврата: 0 — готово/менять нечего, 1 — ошибка.
+# Шаблон Xray в 3x-ui (xrayTemplateConfig):
+#  1) отключает журнал доступа и DNS-журнал, чтобы на RELAY не копились адреса назначения пользователей (log.access, log.dnsLog);
+#  2) на малой ОЗУ уменьшает буфер соединения policy.levels.0.bufferSize: по умолчанию Xray держит до 512 КБ на соединение в каждую сторону,
+#     при сотнях соединений это сотни МБ. 128 КБ при ОЗУ до 1,5 ГБ, 256 КБ до 4 ГБ, выше — без изменений. Меньшее уже заданное значение не трогается.
+# Перед правкой делает копию базы. Код возврата: 0 — готово/менять нечего, 1 — ошибка.
 import json, os, shutil, sqlite3, sys, time
 
 DB = os.environ.get("CHAIN_XUI_DB", "/etc/x-ui/x-ui.db")
@@ -2258,18 +2286,33 @@ try:
 except Exception as e:
     print("шаблон Xray не разобран: %s" % e)
     sys.exit(1)
+changed = []
 log = tpl.setdefault("log", {})
 want = {"access": "none", "dnsLog": False}
 if str(log.get("loglevel", "")).lower() in ("debug", "info"):
     want["loglevel"] = "warning"
-if all(log.get(k) == v for k, v in want.items()):
-    print("журналы Xray уже отключены")
+if not all(log.get(k) == v for k, v in want.items()):
+    log.update(want); changed.append("журнал доступа и DNS-журнал отключены")
+try:
+    mem_mb = int(os.environ.get("CHAIN_MEM_MB") or [l for l in open("/proc/meminfo") if l.startswith("MemTotal:")][0].split()[1]) // (1 if os.environ.get("CHAIN_MEM_MB") else 1024)
+except Exception:
+    mem_mb = 0
+buf = 128 if 0 < mem_mb <= 1536 else (256 if 0 < mem_mb <= 4096 else 0)
+if buf:
+    lvl = tpl.setdefault("policy", {}).setdefault("levels", {}).setdefault("0", {})
+    try:
+        cur = int(lvl.get("bufferSize")) if lvl.get("bufferSize") is not None else None
+    except (TypeError, ValueError):
+        cur = None
+    if cur is None or cur > buf:
+        lvl["bufferSize"] = buf; changed.append("буфер соединения %d КБ" % buf)
+if not changed:
+    print("менять нечего: журналы отключены, буфер соединения уже не больше нужного (или для этого объёма ОЗУ не требуется)")
     sys.exit(0)
 shutil.copy2(DB, "%s.bak-%s" % (DB, time.strftime("%Y%m%d-%H%M%S")))
-log.update(want)
 con.execute("update settings set value=? where key='xrayTemplateConfig'", (json.dumps(tpl, ensure_ascii=False),))
 con.commit()
-print("журнал доступа и DNS-журнал Xray отключены (нужен перезапуск x-ui)")
+print("изменено: " + ", ".join(changed) + " (нужен перезапуск x-ui)")
 sys.exit(0)
 __CHAIN_EOF_RELAY_HARDEN_PY__
 
@@ -2424,9 +2467,9 @@ __CHAIN_EOF_FAILCLOSED_PY__
   cat > "$D/speedtest.py" <<'__CHAIN_EOF_SPEEDTEST_PY__'
 #!/usr/bin/env python3
 # chain-speedtest — скорость цепочки, измеренная на RELAY (без вашей линии до RELAY): клиент на RELAY → nginx → туннель → BACKEND → интернет.
-# Измеряется скорость «вниз» и «вверх» для двух профилей отправки, чтобы было видно, что даёт настройка:
-#   прежний — POST 1 МБ и пауза 30 мс (значения Xray по умолчанию, так работают клиенты без настройки);
-#   текущий — параметры из инбаунда пользователей, то есть то, что клиенты получают с подпиской.
+# Измеряется скорость «вниз» и «вверх» для двух профилей, чтобы было видно, что даёт режим инбаунда:
+#   прежний — packet-up с значениями Xray по умолчанию (POST 1 МБ, пауза 30 мс);
+#   текущий — режим из инбаунда пользователей (stream-up), то есть то, что клиенты получают с подпиской.
 # Использование: chain-speedtest [--size МБ] [--quick] [--check]
 #   --size N   объём передачи в каждую сторону (по умолчанию 40 МБ);  --quick — 15 МБ
 #   --check    быстрая проверка для автоматики: передача 6 МБ в обе стороны с текущим профилем; код возврата 0 — работает, 1 — нет
@@ -2587,7 +2630,7 @@ def main():
         print("не удалось прочитать инбаунд пользователей из базы 3x-ui: %s" % e); return 2
     if not SKIP_BRIDGE and bridge_conns() < 1:
         print("мост не подключён: измерять нечего (chain-status, journalctl -u chain-bridge на BACKEND)"); return 1
-    tuned = any(str(xh.get(k, OLD[k])) != OLD[k] for k in OLD)
+    tuned = xh.get("mode") != "packet-up" or any(str(xh.get(k, OLD[k])) != OLD[k] for k in OLD)
     with tempfile.TemporaryDirectory() as tmp:
         if CHECK:
             # коды возврата: 0 — текущий профиль работает; 1 — прежний работает, а текущий нет (настройку надо откатить);
@@ -2597,14 +2640,14 @@ def main():
             if good(cur):
                 print("проверка скорости: вниз %.0f, вверх %.0f Мбит/с" % (cur["down"], cur["up"])); return 0
             if tuned:
-                old = measure("прежний", dict(xh, **OLD), uid, domain, xb, tmp, backend=False)
+                old = measure("прежний", dict(xh, mode="packet-up", **OLD), uid, domain, xb, tmp, backend=False)
                 if good(old):
-                    print("проверка скорости: с настроенными параметрами передача не проходит (HTTP вниз %s, вверх %s), с прежними проходит" % (cur.get("down_code"), cur.get("up_code"))); return 1
+                    print("проверка скорости: в текущем режиме передача не проходит (HTTP вниз %s, вверх %s), в прежнем (packet-up) проходит" % (cur.get("down_code"), cur.get("up_code"))); return 1
             print("проверка скорости: тестовый сервер недоступен, проверить нельзя (%s)" % (cur.get("err") or "HTTP вниз %s, вверх %s" % (cur.get("down_code"), cur.get("up_code")))); return 3
         print("Скорость цепочки, измеренная на RELAY (без вашего канала до RELAY), %d МБ в каждую сторону" % SIZE_MB)
         results = []
-        old_xh = dict(xh); old_xh.update(OLD)
-        for name, x in ((("прежний (POST 1 МБ, пауза 30 мс)", old_xh),) + ((("текущий (из подписки)", xh),) if tuned else ())):
+        old_xh = dict(xh, mode="packet-up"); old_xh.update(OLD)
+        for name, x in ((("прежний (packet-up, POST 1 МБ, пауза 30 мс)", old_xh),) + ((("текущий (%s, из подписки)" % xh.get("mode", "auto"), xh),) if tuned else ())):
             print("  измеряю: %s …" % name, flush=True)
             results.append(measure(name, x, uid, domain, xb, tmp))
     print()
@@ -2624,9 +2667,9 @@ def main():
     print()
     if tuned and len(good) == 2 and good[0]["up"] > 0:
         gain = (good[1]["up"] / good[0]["up"] - 1) * 100
-        print("  Вывод: настроенные параметры отправки дают %+.0f%% к скорости вверх." % gain)
+        print("  Вывод: текущий режим (%s) даёт %+.0f%% к скорости вверх относительно packet-up по умолчанию." % (xh.get("mode", "auto"), gain))
     elif not tuned:
-        print("  Вывод: параметры отправки в инбаунде не заданы: клиенты работают как «прежний» профиль. Запустите скрипт — он предложит обновить компоненты.")
+        print("  Вывод: инбаунд пользователей работает как packet-up по умолчанию. Запустите скрипт — он предложит обновить компоненты (перевод на stream-up).")
     hi = max(cur["cpu_relay_down"], cur["cpu_relay_up"], cur.get("cpu_backend_down") or 0, cur.get("cpu_backend_up") or 0)
     if cur["up"] >= 0.7 * cur["down"]:
         print("  Серверная часть не ограничивает отдачу (вверх не меньше 70%% от вниз).\n  Если на телефоне вверх заметно ниже, смотрите линию оператора и обновление подписки в приложении.")
@@ -2643,22 +2686,22 @@ __CHAIN_EOF_SPEEDTEST_PY__
 
   cat > "$D/speed-tune.py" <<'__CHAIN_EOF_SPEED_TUNE_PY__'
 #!/usr/bin/env python3
-# Параметры отправки XHTTP в инбаунде пользователей (порт 21443): размер POST и пауза между POST.
-# Они же попадают в ссылку подписки (extra), поэтому клиенты получают их при обновлении подписки; серверу значения нужны, чтобы принимать крупные POST
-# (сервер по умолчанию отвергает POST больше 1 МБ).
-#   apply   задать значения, если они не заданы или равны значениям Xray по умолчанию (1000000, 30 и 30); прежние значения запоминаются
+# Режим XHTTP в инбаунде пользователей (порт 21443): stream-up, как у туннеля. Режим попадает в ссылку подписки, клиенты получают его при обновлении подписки.
+# scMaxEachPostBytes, scMinPostsIntervalMs и scMaxBufferedPosts работают только в packet-up: в stream-up они не нужны, поэтому убираются
+# (только если заданы нашими значениями, значениями по умолчанию или пустые; чужие значения не трогаются).
+#   apply   перевести инбаунд на stream-up и убрать параметры packet-up; прежние значения запоминаются
 #   revert  вернуть запомненные прежние значения
-#   status  показать текущие значения
-# Значения — диапазоны, а не одно число: фиксированная пауза 30 мс — известная примета, случайный разброс её сглаживает.
+#   status  показать режим и параметры packet-up
 # Нужен перезапуск x-ui (его делает вызывающий скрипт). Код возврата: 0 — готово, 1 — ошибка.
 import json, os, shutil, sqlite3, sys, time
 
 DB = os.environ.get("CHAIN_XUI_DB", "/etc/x-ui/x-ui.db")
 PREV = os.environ.get("CHAIN_SPEED_TUNE_PREV", "/var/lib/chain/speed-tune.prev")
-# scMaxBufferedPosts (только сервер): сколько POST, пришедших вне очереди, сервер держит в памяти на сессию (по умолчанию 30 × до 2 МБ = до 60 МБ на сессию);
-# 12 хватает: при паузе 8–14 мс и RTT в десятки миллисекунд вне очереди приходят единицы POST
-WANT = {"scMaxEachPostBytes": "1200000-2000000", "scMinPostsIntervalMs": "8-14", "scMaxBufferedPosts": 12}
-DEFAULT = {"scMaxEachPostBytes": "1000000", "scMinPostsIntervalMs": "30", "scMaxBufferedPosts": 30}
+MODE = "stream-up"
+# параметры только для packet-up и значения, которые ставил этот скрипт или Xray по умолчанию
+PACKET_ONLY = {"scMaxEachPostBytes": {"", "1200000-2000000", "1000000"},
+               "scMinPostsIntervalMs": {"", "8-14", "30"},
+               "scMaxBufferedPosts": {"", "12", "30"}}
 cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
 if not os.path.exists(DB):
     print("база 3x-ui не найдена: %s" % DB); sys.exit(1)
@@ -2672,14 +2715,22 @@ xh = ss.setdefault("xhttpSettings", {})
 def save():
     con.execute("update inbounds set stream_settings = ? where id = ?", (json.dumps(ss, ensure_ascii=False), iid)); con.commit()
 if cmd == "status":
-    for k in WANT:
-        print("%s=%s" % (k, xh.get(k, "(не задан, по умолчанию %s)" % DEFAULT[k])))
+    print("mode=%s" % xh.get("mode", "(не задан, auto)"))
+    for k in PACKET_ONLY:
+        print("%s=%s" % (k, xh.get(k, "(не задан)")))
 elif cmd == "apply":
-    prev, changed = {}, []
-    for k, v in WANT.items():
-        cur = xh.get(k)
-        if cur is None or str(cur) == str(DEFAULT[k]):
-            prev[k] = cur; xh[k] = v; changed.append(k)
+    prev, changed, kept = {}, [], []
+    if xh.get("mode") != MODE:
+        prev["mode"] = xh.get("mode"); xh["mode"] = MODE; changed.append("mode=%s" % MODE)
+    for k, ok in PACKET_ONLY.items():
+        if k not in xh:
+            continue
+        if str(xh[k]) in ok:
+            prev[k] = xh.pop(k); changed.append("убран %s" % k)
+        else:
+            kept.append("%s=%s" % (k, xh[k]))
+    if kept:
+        print("оставлены чужие значения (в stream-up не действуют): " + ", ".join(kept))
     if not changed:
         print("unchanged"); sys.exit(0)
     shutil.copy2(DB, "%s.bak-speed-%s" % (DB, time.strftime("%Y%m%d-%H%M%S")))
@@ -2689,7 +2740,7 @@ elif cmd == "apply":
         old.setdefault(k, v)   # прежние значения из первого применения не затираются
     json.dump(old, open(PREV, "w"))
     save()
-    print("changed: " + ", ".join("%s=%s" % (k, WANT[k]) for k in changed))
+    print("changed: " + ", ".join(changed))
 elif cmd == "revert":
     if not os.path.exists(PREV):
         print("нет сохранённых прежних значений"); sys.exit(1)
