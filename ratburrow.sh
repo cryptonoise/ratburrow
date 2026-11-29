@@ -193,7 +193,7 @@ step_info() {  # step_info PID ФАЙЛ_СТАТУСА СМЕЩЕНИЕ_ЛОГА
   INFO=$st
   [ -n "$proc" ] && INFO="${INFO:+$INFO · }$(proc_hint "$proc")"
   idle=$((SECONDS - lastchg))
-  if [ "$idle" -ge 30 ]; then INFO="${INFO:+$INFO · }нет новых сообщений ${idle}с, процесс выполняется"; fi
+  if [ "$idle" -ge 30 ]; then INFO="${INFO:+$INFO · }нет новых сообщений · , процесс выполняется"; fi
   INFO=${INFO//[[:cntrl:]]/ }
 }
 
