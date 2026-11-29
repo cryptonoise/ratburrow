@@ -1318,7 +1318,7 @@ run_install() {
   step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
   /usr/local/bin/sync-sub-path >>"$LOG" 2>&1 || true
   step_run "3x-ui: журналы Xray отключены, буфер соединения Xray уменьшен под объём памяти" python3 "$TMPD/relay-harden.py" || warn "журналы и буфер Xray не изменены (см. лог)"
-  step_run "Режим stream-up в инбаунде пользователей (параметры packet-up не нужны)" python3 "$TMPD/speed-tune.py" apply || warn "режим инбаунда пользователей не проверен (см. лог)"
+  step_run "Режим stream-up в инбаунде пользователей" python3 "$TMPD/speed-tune.py" apply || warn "режим инбаунда пользователей не проверен (см. лог)"
   step_run "Перезапуск 3x-ui (применение маршрутизации)" bash -c 'systemctl restart x-ui && sleep 4 && systemctl is-active --quiet x-ui' || warn "x-ui не перезапустился"
   step_run "chain-health, автотест после перезагрузки, проверка сертификата, счётчик соединений" lscript "$TMPD/health-relay.sh" "$VER_PATH" || warn "chain-health установлен не полностью (см. лог)"
   install -m 755 "$TMPD/failclosed.py" /usr/local/bin/chain-failclosed
@@ -1327,7 +1327,7 @@ run_install() {
   # [10] мост на BACKEND
   section "BACKEND: мост Xray"
   step_run "Установка Xray $XRAY_VER (проверка SHA-256), запуск chain-bridge, инструменты обновления" backend_bridge || die "мост не запустился (journalctl -u chain-bridge на BACKEND)"
-  step_run "Сторож моста (локальный, в сеть ничего не отправляет), keepalive HTTP/2, защита моста" rscript "$TMPD/watchdog-install.sh" || warn "сторож моста установлен не полностью (см. лог)"
+  step_run "Сторож моста, keepalive HTTP/2, защита моста" rscript "$TMPD/watchdog-install.sh" || warn "сторож моста установлен не полностью (см. лог)"
   step_run "BACKEND: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" rscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти на BACKEND применены не полностью (см. лог)"
   step_run "SSH-ключ RELAY для перезапуска моста (разрешена только эта команда)" setup_restart_key || warn "ключ для перезапуска моста не настроен (см. лог): RELAY не сможет сам перезапустить мост"
 
