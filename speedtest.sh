@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # speedtest.sh — сквозная диагностика цепочки: клиент → RELAY → BACKEND → интернет и обратно.
 # Работает на macOS, Linux и Windows (Git Bash). Отчёт выводится в консоль и сохраняется в папку «Загрузки» (speedtest_дата_время.txt).
-#   curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/speedtest.sh | sudo bash
+#   cd / && curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/speedtest.sh | sudo bash
 #   Windows (Git Bash, без sudo): curl -fsSL <та же ссылка> | bash
 # Совместимость: bash 3.2 (стандартный на macOS), без ассоциативных массивов.
+
+# Если каталог, из которого запущен скрипт, удалён или недоступен, дочерние команды
+# наследуют невалидный cwd и Bash печатает повторяющиеся getcwd/job-working-directory.
+# В этом случае переходим в /; при нормальном cwd исходный каталог не меняется.
+if ! (pwd -P >/dev/null 2>&1); then
+  cd / 2>/dev/null || { echo "не удалось перейти в доступный рабочий каталог"; exit 1; }
+fi
 
 # При запуске «curl | bash» stdin — сам скрипт: любая команда, читающая stdin (ssh), съедала остаток, и итог не печатался.
 # Поэтому остаток сохраняется во временный файл и запускается оттуда.
@@ -12,7 +19,7 @@ if [ ! -t 0 ] && [ -z "${ST_SELF:-}" ]; then
 fi
 [ -n "${ST_SELF:-}" ] && rm -f "$ST_SELF"
 
-ST_VERSION="2.7"
+ST_VERSION="2.8"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -1064,7 +1071,7 @@ seg_scale() {
 # ───────────────────────── приветствие и ввод ─────────────────────────
 echo
 printf '  '; grad_text "SPEEDTEST"; printf '  %sv%s%s\n' "$D" "$ST_VERSION" "$R"
-echo "  ${D}сквозной тест цепочки: клиент → RELAY → BACKEND → интернет и обратно${R}"
+echo "  ${D}тест клиента → RELAY отдельно; RELAY → BACKEND → интернет (Xray)${R}"
 echo
 
 if ! { : </dev/tty; } 2>/dev/null; then
