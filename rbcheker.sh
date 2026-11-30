@@ -1031,11 +1031,11 @@ speed_path() {
       res_put "$tag" "$([ $dir = down ] && echo LDL || echo LUL)" "$PG_LOSS"
       printf '  %s RTT %s мс, потери %s%%\n' "$(padc "  пинг до ${pingto} под нагрузкой" 34)" "$PG_AVG" "$PG_LOSS"
     fi
-    if [ "$multi" = 1 ]; then
-      mb4=$(pick_mb "${mbps:-0}" 4)
-      r=$(xfer_fit "$p" "$dir" 4 "$mb4" "$hs"); mbps=${r%% *}
+    if [ "$multi" -gt 1 ]; then
+      mb4=$(pick_mb "${mbps:-0}" "$multi")
+      r=$(xfer_fit "$p" "$dir" "$multi" "$mb4" "$hs"); mbps=${r%% *}
       res_put "$tag" "$([ $dir = down ] && echo D4 || echo U4)" "$mbps"
-      printf '  %s %8s Мбит/с   (%s МБ суммарно, %s с)\n' "$(padc "$([ $dir = down ] && echo 'скачивание, 4 потока' || echo 'загрузка, 4 потока')" 34)" "$mbps" "$(awk -v b="$(echo "$r" | awk '{print $2}')" 'BEGIN { printf "%.0f", b / 1048576 }')" "$(echo "$r" | awk '{print $3}')"
+      printf '  %s %8s Мбит/с   (%s МБ суммарно, %s с)\n' "$(padc "$([ $dir = down ] && echo "скачивание, $multi пот." || echo "загрузка, $multi пот.")" 34)" "$mbps" "$(awk -v b="$(echo "$r" | awk '{print $2}')" 'BEGIN { printf "%.0f", b / 1048576 }')" "$(echo "$r" | awk '{print $3}')"
     fi
   done
 }
@@ -1525,7 +1525,7 @@ fi
 if [ $SPEED -eq 1 ] && [ $RELAY_OK -eq 1 ]; then
   section "Пропускная способность по участкам (SSH-потоки, шифрование aes-gcm)"
   note "Скорость здесь измеряется по SSH-порту RELAY (${RELAY_PORT}); отдельный тест выше проверяет установление TCP/TLS-соединений к RELAY:443. Это не замер пропускной способности HTTPS/443: для него нужен совместимый тестовый endpoint на стороне RELAY. Порты не открываются. Размер подбирается так, чтобы каждый SSH-замер длился около ${XFER_SEC} с."
-  run "client ↔ RELAY: скачивание и загрузка, 1 и 4 потока, пинг под нагрузкой" "speed_path relay rs $RELAY_IP 1" "ssh root@relay: head -c N /dev/zero | cat; dd | ssh … wc -c" '.'
+  run "client ↔ RELAY: скачивание и загрузка, 1 и до ${ADAPT_STREAMS} потоков, пинг под нагрузкой" "speed_path relay rs $RELAY_IP $ADAPT_STREAMS" "ssh root@relay: head -c N /dev/zero | cat; dd | ssh … wc -c" '.'
   if [ $BACKEND_OK -eq 1 ]; then
     run "client ↔ BACKEND через RELAY: весь физический путь цепочки (1 поток)" "speed_path via bs_via '' 0" "ssh -o ProxyCommand=… root@backend" '.'
     [ "$BK_MODE" = direct ] && run "client ↔ BACKEND напрямую, мимо relay (1 поток)" "speed_path direct bs_direct '' 0" "ssh root@backend" '.'
@@ -1980,7 +1980,7 @@ segline() {
 emit ""
 emit "${B}  Карта цепочки: клиент → RELAY → BACKEND → интернет${R}"
 detail_c2r="ICMP до relay: потери $(pval client\>relay LOSS)%, RTT $(pval client\>relay AVG) мс, джиттер $(pval client\>relay MDEV) мс"
-[ -n "$(res_get relay D1)" ] && detail_c2r="$detail_c2r; скорость ↓$(res_get relay D1) / ↑$(res_get relay U1) Мбит/с (1 поток), ↓$(res_get relay D4) / ↑$(res_get relay U4) (4 потока)"
+[ -n "$(res_get relay D1)" ] && detail_c2r="$detail_c2r; скорость ↓$(res_get relay D1) / ↑$(res_get relay U1) Мбит/с (1 поток), ↓$(res_get relay D4) / ↑$(res_get relay U4) (${ADAPT_STREAMS} потока)"
 detail_r2b=""
 [ "$(pval relay\>backend LOSS)" != "-" ] && detail_r2b="relay→backend: потери $(pval relay\>backend LOSS)%, RTT $(pval relay\>backend AVG) мс; backend→relay: потери $(pval backend\>relay LOSS)%, RTT $(pval backend\>relay AVG) мс"
 [ -n "$(res_get r2b S)" ] && detail_r2b="$detail_r2b; скорость ↑$(res_get r2b S) / ↓$(res_get b2r S) Мбит/с"
