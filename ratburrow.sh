@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.27"
+RB_VERSION="4.28"
 NAME="RatBurrow"
 
 set -u
@@ -215,7 +215,7 @@ term_cols() {  # ширина терминала. tput cols внутри $(...) 
 
 # Делит текст на строки не длиннее W символов (по пробелам), не больше MAXN строк; хвост заменяется на «…». Результат — WRAP_LINES
 WRAP_LINES=()
-wrap_text() {  # wrap_text "текст" ширина макс_строк
+spin_wrap() {  # spin_wrap "текст" ширина макс_строк
   local s="$1" w="$2" max="$3" n=0 cut
   WRAP_LINES=()
   [ "$w" -ge 20 ] || w=20
@@ -235,7 +235,7 @@ wrap_text() {  # wrap_text "текст" ширина макс_строк
 # (label, t0, i, cols, quiet) и глобальную INFO — так работает динамическая область видимости bash.
 draw_block() {
   local el=$((SECONDS - t0)) k last total=0 out="" line pre suf
-  wrap_text "$label (${el}с)" $((cols - 6)) 2
+  spin_wrap "$label (${el}с)" $((cols - 6)) 2
   last=$((${#WRAP_LINES[@]} - 1))
   for k in "${!WRAP_LINES[@]}"; do
     line=${WRAP_LINES[$k]}
@@ -247,7 +247,7 @@ draw_block() {
     out+=$'\033[K\n'; total=$((total + 1))
   done
   if [ "$quiet" -eq 0 ] && [ -n "$INFO" ]; then
-    wrap_text "$INFO" $((cols - 8)) 2
+    spin_wrap "$INFO" $((cols - 8)) 2
     for k in "${!WRAP_LINES[@]}"; do
       if [ "$k" -eq 0 ]; then out+="    ${DIM}↳ ${WRAP_LINES[$k]}${R}"; else out+="      ${DIM}${WRAP_LINES[$k]}${R}"; fi
       out+=$'\033[K\n'; total=$((total + 1))
