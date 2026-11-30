@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.25"
+RB_VERSION="4.26"
 NAME="RatBurrow"
 
 set -u
@@ -408,6 +408,8 @@ RBUNIT
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable rb-net-tune.service >/dev/null 2>&1 || true
   /usr/local/sbin/rb-net-tune fq || true
+  # журнал блокировок ufw на одном ядре под сканированием интернета съедает процессор и диск: отключаем (правила работают как раньше)
+  command -v ufw >/dev/null 2>&1 && ufw logging off >/dev/null 2>&1 || true
   return 0
 }
 
@@ -1501,7 +1503,11 @@ component_markers() {
   [ -n "$bv" ] && { marker_set PEER_XRAY_VERSION "$bv"; marker_set PEER_XRAY_SEEN "$now"; }
   marker_set COMPONENTS "$RB_VERSION"   # RELAY — последним: пока его нет, RELAY не обращается к BACKEND командой «версия»
 }
-run_component_update() {
+# флаг плановых работ: chain-health в это время не записывает остановку служб как сбой (флаг устаревает через 20 минут)
+maint_on() { touch /run/chain-maintenance 2>/dev/null || true; }
+maint_off() { rm -f /run/chain-maintenance 2>/dev/null || true; }
+run_component_update() { maint_on; _run_component_update "$@"; local rc=$?; maint_off; return $rc; }
+_run_component_update() {
   INSTALL_KIND="chain"
   STEP=0; TOTAL=5
   if [ -z "${DOMAIN:-}" ] || [ -z "${VER_PATH:-}" ] || [ ! -f /etc/nginx/sites-available/xpn.conf ]; then
@@ -1662,7 +1668,8 @@ selftest_retry() {  # сквозная проверка с тремя попыт
   done
   return 1
 }
-run_update_xray() {
+run_update_xray() { maint_on; _run_update_xray "$@"; local rc=$?; maint_off; return $rc; }
+_run_update_xray() {
   INSTALL_KIND="chain"
   STEP=0; TOTAL=4
   if [ "$(marker_get ROLE)" = backend ]; then

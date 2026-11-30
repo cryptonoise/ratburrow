@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.25"
+RB_PART_VERSION="4.26"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -209,6 +209,14 @@ grpc_buffer_size 64k;
 EOT2
   # оборванные клиентами соединения закрываются сразу, без ожидания FIN: буферы освобождаются быстрее
   grep -q '^reset_timedout_connection' "$F" || echo 'reset_timedout_connection on;' >> "$F"
+  # TLS 1.3: AES-128-GCM первым. Его выбирают большинство сайтов для Chrome (одинаковый ответ сервера, как у обычных сайтов),
+  # и он дешевле по процессору, чем AES-256, что важно на одном ядре. Директива есть с nginx 1.19.4.
+  sed -i '/^ssl_conf_command Ciphersuites /d' "$F"
+  ngv=$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9.]*\).*#\1#p')
+  if [ -n "$ngv" ] && [ "$(printf '%s\n' 1.19.4 "$ngv" | sort -V | head -n1)" = 1.19.4 ]; then
+    echo 'ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256;' >> "$F"
+    nginx -t >/dev/null 2>&1 || sed -i '/^ssl_conf_command Ciphersuites /d' "$F"
+  fi
 fi
 nginx -t
 systemctl restart nginx
@@ -411,6 +419,22 @@ EOD
   return 0
 }
 
+# chain-memguard (версии 4.18–4.20) в коде больше нет, но на уже настроенных серверах служба осталась и опрашивает систему впустую: убираем
+remove_legacy_memguard() {
+  local f found=0
+  for f in /etc/systemd/system/chain-memguard* /usr/local/bin/chain-memguard* /usr/local/sbin/chain-memguard* /etc/default/chain-memguard* /etc/chain-memguard*; do
+    [ -e "$f" ] && found=1
+  done
+  systemctl list-unit-files 2>/dev/null | grep -q '^chain-memguard' && found=1
+  [ $found -eq 1 ] || return 0
+  systemctl disable --now chain-memguard.service chain-memguard.timer >/dev/null 2>&1 || true
+  pkill -f chain-memguard 2>/dev/null || true
+  rm -f /etc/systemd/system/chain-memguard* /usr/local/bin/chain-memguard* /usr/local/sbin/chain-memguard* /etc/default/chain-memguard* /etc/chain-memguard*
+  rm -f /etc/systemd/system/multi-user.target.wants/chain-memguard* /etc/systemd/system/timers.target.wants/chain-memguard*
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  echo "chain-memguard: удалён"
+}
+
 # earlyoom (версия 4.16) убивал самый тяжёлый процесс, то есть xray: убираем
 remove_earlyoom() {
   rm -f /etc/systemd/system/earlyoom.service.d/chain.conf
@@ -521,7 +545,7 @@ do_status() {
 [ "$#" -gt 0 ] || set -- status
 for a in "$@"; do
   case "$a" in
-    apply)    setup_swap; trim_services; write_sysctl; write_limits; remove_earlyoom ;;
+    apply)    setup_swap; trim_services; write_sysctl; write_limits; remove_earlyoom; remove_legacy_memguard ;;
     activate) do_activate ;;
     remove)   do_remove ;;
     status)   do_status ;;
@@ -990,6 +1014,11 @@ open("/etc/nginx/snippets/chain-headers.conf", "w").write(
     'add_header Referrer-Policy "strict-origin-when-cross-origin" always;\n'
     'add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;\n'
     'add_header X-Request-ID $request_id always;\n')
+import subprocess, re as _re
+_v = subprocess.run(["nginx", "-v"], capture_output=True, text=True).stderr
+_m = _re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", _v)
+CIPHER_LINE = ("# TLS 1.3: AES-128-GCM первым (как у большинства сайтов для Chrome; дешевле по процессору)\n"
+               "ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256;\n") if _m and tuple(map(int, _m.groups())) >= (1, 19, 4) else ""
 open("/etc/nginx/conf.d/chain-limit.conf", "w").write(
     "limit_req_zone $binary_remote_addr zone=chain_site:10m rate=10r/s;\nlimit_req_status 429;\n"
     "# Пропускная способность XHTTP (stream-up) через HTTP/2.\n"
@@ -999,7 +1028,8 @@ open("/etc/nginx/conf.d/chain-limit.conf", "w").write(
     "http2_chunk_size 16k;\n"
     "# буфер чтения ответа Xray (по умолчанию 4–8k): крупнее — меньше системных вызовов при высокой скорости\n"
     "grpc_buffer_size 64k;\n"
-    "keepalive_requests 100000;\n")
+    "keepalive_requests 100000;\n"
+    + CIPHER_LINE)
 if not os.path.exists("/etc/nginx/chain-backend.conf"):
     open("/etc/nginx/chain-backend.conf", "w").write(
         "allow all;\n" if backend == "any" else "allow %s;\nallow 127.0.0.1;\ndeny all;\n" % backend)
@@ -1537,6 +1567,9 @@ if [ "${1:-}" = "--show" ]; then
   if [ -s /var/log/chain-incidents.log ]; then echo "сбои (3 последних, всё: chain-incident --show):"; tail -n 3 /var/log/chain-incidents.log | sed 's/^/  /'; else echo "сбои:         записей нет"; fi
   exit 0
 fi
+# плановые работы (обновление ratburrow): службы перезапускаются намеренно, сбой не записываем и мост не трогаем
+MF=${CHAIN_MAINT_FILE:-/run/chain-maintenance}
+if [ -e "$MF" ] && [ $((now - $(stat -c %Y "$MF" 2>/dev/null || echo 0))) -lt 1200 ]; then exit 0; fi
 mkdir -p "$(dirname "$H")"
 exec 9>"${CHAIN_HEALTH_LOCK:-/run/chain-health.lock}"; flock -n 9 || exit 0
 
