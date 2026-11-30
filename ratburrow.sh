@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.26"
+RB_VERSION="4.27"
 NAME="RatBurrow"
 
 set -u
@@ -765,27 +765,35 @@ PREP_MARKER_FILE="$PREP_MARKER_DIR/.preserver-ran"   # тот же путь, ч�
 # neutralize_sshd_dropins, disable_ssh_socket_activation, verify_and_restart_sshd, prep_rollback, prep_fastfetch_ppa, prep_fastfetch_deb, run_prepare
 
 # метки работы со скриптом на ЭТОМ сервере: подготовка сервера и настройка защищённого канала
+# перенос текста по словам под ширину терминала: wrap_text ширина_терминала "префикс первой строки" "префикс остальных" текст...
+# (ширина текста = ширина терминала минус видимая длина префикса без цветовых кодов; абзац пишется одной строкой, а не руками разбитый на куски)
+wrap_text() {
+  local cols=$1 first=$2 rest=$3 line="" word cur plain w; shift 3
+  plain=$(printf '%s' "$first" | sed $'s/\033\\[[0-9;]*m//g')
+  w=$(( cols - 2 - ${#plain} )); [ "$w" -gt 96 ] && w=96; [ "$w" -lt 30 ] && w=30
+  cur=$first
+  for word in $*; do
+    if [ -z "$line" ]; then line=$word
+    elif [ $(( ${#line} + 1 + ${#word} )) -le "$w" ]; then line="$line $word"
+    else printf '%s%s\n' "$cur" "$line"; cur=$rest; line=$word; fi
+  done
+  [ -n "$line" ] && printf '%s%s\n' "$cur" "$line"
+  return 0
+}
 # Описание пути трафика для «Плана установки»
 print_reverse_tunnel_plan() {
-  local p="                 "   # отступ под подписью (как у kv)
+  local p="                 " w   # отступ под подписью (как у kv); w — ширина терминала
+  w=$(term_cols)
   printf '  %s%-14s%s %s\n' "$DIM" "Reverse Tunnel" "$R" "как идёт трафик от клиента до интернета:"
-  printf '%s%s1.%s Клиент отправляет запрос на RELAY — на ваш домен, по секретному\n' "$p" "$B" "$R"
-  printf '%s   пути, в Xray (VLESS поверх XHTTP). По любому другому пути\n' "$p"
-  printf '%s   RELAY отдаёт «живой» сайт-приманку (honeypot). Для провайдера\n' "$p"
-  printf '%s   это обычный HTTPS на сайт.\n' "$p"
-  printf '%s%s2.%s BACKEND заранее открывает туннель (Xray + XHTTP) к RELAY,\n' "$p" "$B" "$R"
-  printf '%s   и RELAY передаёт по нему запрос клиента.\n' "$p"
-  printf '%s%s3.%s BACKEND обращается к сайту со своего IP. Сайт видит BACKEND,\n' "$p" "$B" "$R"
-  printf '%s   а не вас и не RELAY.\n' "$p"
-  printf '%s%s4.%s Ответ возвращается тем же путём:\n' "$p" "$B" "$R"
-  printf '%s   BACKEND → туннель → RELAY → клиент.\n' "$p"
+  wrap_text "$w" "${p}${B}1.${R} " "${p}   " "Клиент отправляет запрос на RELAY — на ваш домен, по секретному пути, в Xray (VLESS поверх XHTTP). По любому другому пути RELAY отдаёт «живой» сайт-приманку (honeypot). Для провайдера это обычный HTTPS на сайт."
+  wrap_text "$w" "${p}${B}2.${R} " "${p}   " "BACKEND заранее открывает туннель (Xray + XHTTP) к RELAY, и RELAY передаёт по нему запрос клиента."
+  wrap_text "$w" "${p}${B}3.${R} " "${p}   " "BACKEND обращается к сайту со своего IP. Сайт видит BACKEND, а не вас и не RELAY."
+  wrap_text "$w" "${p}${B}4.${R} " "${p}   " "Ответ возвращается тем же путём: BACKEND → туннель → RELAY → клиент."
   printf '\n%s%sКто что видит:%s\n' "$p" "$B" "$R"
-  printf '%s  Провайдер клиента: соединение с российским IP и вашим доменом,\n' "$p"
-  printf '%s                     внутри TLS.\n' "$p"
-  printf '%s  Сеть между серверами: одно долгое TLS-соединение\n' "$p"
-  printf '%s                     BACKEND → RELAY:443.\n' "$p"
-  printf '%s  RELAY: адреса назначения пользователей, но не содержимое HTTPS.\n' "$p"
-  printf '%s  BACKEND: адреса назначения и DNS-запросы; сайт видит IP BACKEND.\n' "$p"
+  wrap_text "$w" "${p}  Провайдер клиента:  " "${p}                      " "соединение с российским IP и вашим доменом, внутри TLS."
+  wrap_text "$w" "${p}  Сеть между серверами:  " "${p}                         " "одно долгое TLS-соединение BACKEND → RELAY:443."
+  wrap_text "$w" "${p}  RELAY:  " "${p}          " "адреса назначения пользователей, но не содержимое HTTPS."
+  wrap_text "$w" "${p}  BACKEND:  " "${p}            " "адреса назначения и DNS-запросы; сайт видит IP BACKEND."
 }
 
 # Список служебных команд: print_service_commands relay | backend | both
