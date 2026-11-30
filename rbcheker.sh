@@ -1226,8 +1226,6 @@ printf '# rbcheker.sh v%s | %s UTC | клиент %s | relay %s | backend %s | �
 section "Параметры и доступ"
 emit "  клиент: ${B}$PUB_IP${R}   интерфейс: $DEV   локальный IP: ${LOCAL_IP:-?}   шлюз: ${GW:-нет}   система: $PLAT"
 emit "  relay: ${B}${RELAY_IP}${R}   backend: ${B}${BACKEND_IP:-не указан}${R}   домен (SNI): ${B}${DOMAIN:-не указан}${R}"
-emit "  ресурсы: клиент ${LOCAL_CORES} CPU / ${LOCAL_MEM_MB} МБ; RELAY ${RELAY_CORES:-н/д} CPU / ${RELAY_MEM_MB:-н/д} МБ; BACKEND ${BACKEND_CORES:-н/д} CPU / ${BACKEND_MEM_MB:-н/д} МБ"
-emit "  профиль: ${ADAPT_CLASS}; до ${ADAPT_STREAMS} потоков; замер ${XFER_SEC} с; длительная передача ${ADAPT_LONG_MB} МБ"
 
 if [ $HAVE_KEY -eq 1 ]; then
   RKEY="$TMPD/key.r"; BKEY="$RKEY"; [ "$BKEY_NEW" = 1 ] && BKEY="$TMPD/key.b"; ssh_arrays
@@ -1280,7 +1278,7 @@ esac
 [[ "$LOCAL_MEM_MB" =~ ^[0-9]+$ ]] || LOCAL_MEM_MB=2048
 WEAK_CORES=$LOCAL_CORES; WEAK_MEM_MB=$LOCAL_MEM_MB
 RELAY_CORES=0; RELAY_MEM_MB=0; BACKEND_CORES=0; BACKEND_MEM_MB=0
-R_CAPS='c=$(nproc 2>/dev/null || echo 1); m=$(awk "/MemTotal:/ {printf \"%d\", \\$2/1024; exit}" /proc/meminfo 2>/dev/null); echo "${c:-1} ${m:-1024}"'
+R_CAPS='c=$(nproc 2>/dev/null || echo 1); m=$(awk "/MemTotal:/ {printf \"%d\", \$2/1024; exit}" /proc/meminfo 2>/dev/null); echo "${c:-1} ${m:-1024}"'
 if [ "$RELAY_OK" -eq 1 ]; then
   caps=$(rs "$R_CAPS" 2>/dev/null); read -r RELAY_CORES RELAY_MEM_MB <<<"$caps"
   [[ "$RELAY_CORES" =~ ^[0-9]+$ ]] || RELAY_CORES=1
@@ -1306,6 +1304,9 @@ SCALE_ARGS=(1)
 [ "$ADAPT_STREAMS" -ge 2 ] && SCALE_ARGS+=(2)
 [ "$ADAPT_STREAMS" -ge 4 ] && SCALE_ARGS+=(4)
 [ "$ADAPT_STREAMS" -ge 8 ] && SCALE_ARGS+=(8)
+SCALE_ARGS_STR="${SCALE_ARGS[*]}"
+emit "  ресурсы: клиент ${LOCAL_CORES} CPU / ${LOCAL_MEM_MB} МБ; RELAY ${RELAY_CORES:-н/д} CPU / ${RELAY_MEM_MB:-н/д} МБ; BACKEND ${BACKEND_CORES:-н/д} CPU / ${BACKEND_MEM_MB:-н/д} МБ"
+emit "  профиль: ${ADAPT_CLASS}; до ${ADAPT_STREAMS} потоков; замер ${XFER_SEC} с; длительная передача ${ADAPT_LONG_MB} МБ"
 
 snap C0
 T_START=$SECONDS
@@ -1532,8 +1533,8 @@ if [ $SPEED -eq 1 ] && [ $RELAY_OK -eq 1 ]; then
       run "RELAY ↔ BACKEND: канал между серверами в обе стороны" "
         seg_test r2b rsA $BACKEND_IP $BACKEND_PORT 'relay → backend (загрузка)'
         seg_test b2r bsA $RELAY_IP $RELAY_PORT 'backend → relay (скачивание)'
-        seg_scale r2b rsA $BACKEND_IP $BACKEND_PORT 'relay → backend: потоки' "${SCALE_ARGS[@]}"
-        seg_scale b2r bsA $RELAY_IP $RELAY_PORT 'backend → relay: потоки' "${SCALE_ARGS[@]}"" "ssh -A relay: dd | ssh backend wc -c; ssh -A backend: dd | ssh relay wc -c (1/2/4/8 параллельных потоков)" '.'
+        seg_scale r2b rsA $BACKEND_IP $BACKEND_PORT 'relay → backend: потоки' ${SCALE_ARGS_STR}
+        seg_scale b2r bsA $RELAY_IP $RELAY_PORT 'backend → relay: потоки' ${SCALE_ARGS_STR}" "ssh -A relay: dd | ssh backend wc -c; ssh -A backend: dd | ssh relay wc -c (1/2/4/8 параллельных потоков)" '.'
     fi
   fi
 fi
