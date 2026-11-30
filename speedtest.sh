@@ -1274,7 +1274,11 @@ if have curl; then
     emit "    успешно ${tok} из ${tn}, connect: min ${tmin} / avg ${tavg} / max ${tmax} / p95 ${tp95} мс, джиттер ${tsd} мс, медленных (>0.9 с): ${tslow}"
     sv=0; if [ "$tn" -gt 0 ]; then pf=$(awk -v f="$tfail" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / n }'); sv=$(tcp_sev "$pf"); fi
     ps=$(awk -v f="$tslow" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / (n ? n : 1) }')
-    c=$(sevcol "$sv"); emit "  ${B}▸${R} ${lbl}: отказов ${c}${pf:-0}%${R}, потерянных SYN (оценка по повторам) ${ps}%"
+    if [ "$id" = backendssh ] && [ "$BK_MODE" != direct ]; then
+      emit "  ${B}▸${R} ${lbl}: $(chip info "ОЖИДАЕМО ЗАКРЫТ") прямой SSH на BACKEND закрыт; доступ проверен через RELAY, отказ не является потерей на пути клиента."
+    else
+      c=$(sevcol "$sv"); emit "  ${B}▸${R} ${lbl}: отказов ${c}${pf:-0}%${R}, потерянных SYN (оценка по повторам) ${ps}%"
+    fi
   done
 else
   warnm "curl не найден: раздел пропущен"
@@ -1394,7 +1398,7 @@ fi
 # ───────────────────────── 7. пропускная способность ─────────────────────────
 if [ $SPEED -eq 1 ] && [ $RELAY_OK -eq 1 ]; then
   section "Пропускная способность по участкам (SSH-потоки, шифрование aes-gcm)"
-  note "Данные идут по SSH, порты не открываются. Размер подбирается так, чтобы каждый замер длился около ${XFER_SEC} с. Расход трафика: от десятков до сотен МБ."
+  note "Скорость здесь измеряется по SSH-порту RELAY (${RELAY_PORT}); отдельный тест выше проверяет установление TCP/TLS-соединений к RELAY:443. Это не замер пропускной способности HTTPS/443: для него нужен совместимый тестовый endpoint на стороне RELAY. Порты не открываются. Размер подбирается так, чтобы каждый SSH-замер длился около ${XFER_SEC} с."
   run "client ↔ RELAY: скачивание и загрузка, 1 и 4 потока, пинг под нагрузкой" "speed_path relay rs $RELAY_IP 1" "ssh root@relay: head -c N /dev/zero | cat; dd | ssh … wc -c" '.'
   if [ $BACKEND_OK -eq 1 ]; then
     run "client ↔ BACKEND через RELAY: весь физический путь цепочки (1 поток)" "speed_path via bs_via '' 0" "ssh -o ProxyCommand=… root@backend" '.'
@@ -1539,8 +1543,12 @@ analyze() {
     pf=$(awk -v f="$tfail" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / n }'); sv=$(tcp_sev "$pf")
     ps=$(awk -v f="$tslow" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / n }')
     local seg=c2r lbl="relay:443"; case $tpid in relayssh) lbl="relay:$RELAY_PORT" ;; backendssh) lbl="backend:$BACKEND_PORT (прямой путь, справочно)" ;; esac
-    if [ "$sv" -gt 0 ]; then fnd "$sv" $seg "TCP-соединения к ${lbl}: отказов ${pf}% из ${tn}$(fgt "$pf" 99 && echo ' (порт не отвечает совсем)'). Это реальные потери на пути (SYN не доходит или не возвращается), для TCP это хуже, чем ICMP."; fi
-    if fgt "$ps" 3 && [ "$sv" -eq 0 ] && ! fgt "$tavg" 400; then fnd 1 $seg "TCP-соединения к ${lbl}: ${ps}% попыток потратили >0.9 с (потерянный SYN ушёл на повтор). Потери есть, но соединение со второй попытки проходит."; fi
+    if [ "$tpid" = backendssh ] && [ "$BK_MODE" != direct ]; then
+      : # BACKEND намеренно закрыт снаружи; доступ через RELAY уже проверен отдельно.
+    else
+      if [ "$sv" -gt 0 ]; then fnd "$sv" $seg "TCP-соединения к ${lbl}: отказов ${pf}% из ${tn}$(fgt "$pf" 99 && echo ' (порт не отвечает совсем)'). Это реальные потери на пути (SYN не доходит или не возвращается), для TCP это хуже, чем ICMP."; fi
+      if fgt "$ps" 3 && [ "$sv" -eq 0 ] && ! fgt "$tavg" 400; then fnd 1 c2r "TCP-соединения к ${lbl}: ${ps}% попыток потратили >0.9 с (потерянный SYN ушёл на повтор). Потери есть, но соединение со второй попытки проходит."; fi
+    fi
     if [ "$tpid" = relay443 ] && [ "$sv" -eq 0 ] && ! fgt "$ps" 3; then fnd 0 c2r "TCP-соединения к relay:443: ${tok} из ${tn} успешно, connect avg ${tavg} мс, p95 ${tp95} мс."; fi
   done
 
@@ -1637,11 +1645,17 @@ analyze() {
     num_ok "$l" || continue
     seg_touch r2b
     if fgt "$l" 99; then fnd 0 r2b "${k/>/ → } не отвечает на ICMP (закрыт файрволом)."
-    elif [ "$(loss_sev "$l")" -gt 0 ]; then fnd "$(loss_sev "$l")" r2b "Потери ${l}% на участке ${k/>/ → } (ICMP с сервера на сервер): проблема между хостерами relay и backend. Это ключевое место для обращения в поддержку."; fi
-    if num_ok "$j" && fgt "$j" 15; then fnd 1 r2b "Большой джиттер на участке ${k/>/ → }: ${j} мс."; fi
+    elif [ "$(loss_sev "$l")" -gt 0 ]; then fnd 1 r2b "В одном ICMP-замере обнаружены потери ${l}% на участке ${k/>/ → }. Это предварительный сигнал, а не подтверждённая проблема стыка: повторите замер; обращаться к хостеру стоит только при устойчивых потерях, подтверждённых повторным ping/mtr."; fi
+    if num_ok "$j" && fgt "$j" 15; then
+      local backend_steal; backend_steal=$(gv "SV_backend_steal" "")
+      if num_ok "$backend_steal" && fgt "$backend_steal" 5; then
+        fnd 0 r2b "Джиттер на участке ${k/>/ → } составляет ${j} мс, при этом steal BACKEND за тест ${backend_steal}%. Вероятный источник всплесков — планировщик виртуальной машины BACKEND; это не доказывает проблему стыка хостеров."
+      else
+        fnd 1 r2b "Большой джиттер на участке ${k/>/ → }: ${j} мс. По одному замеру источник не локализован."
+      fi
+    fi
   done
-  l=$(pval relay\>backend LOSS); a=$(pval relay\>backend AVG)
-  if num_ok "$l" && ! fgt "$l" 99 && [ "$(loss_sev "$l")" -eq 0 ]; then fnd 0 r2b "ICMP relay → backend: потерь нет, RTT avg ${a} мс."; fi
+
   local bl=0 bn=0
   for k in cloudflare google yandex; do l=$(pval "backend>$k" LOSS); if num_ok "$l" && ! fgt "$l" 99; then bn=$((bn + 1)); fgt "$l" 2 && bl=$((bl + 1)); fi; done
   if [ $bn -gt 0 ]; then seg_touch b2n; if [ $bl -ge 2 ]; then fnd 2 b2n "С backend потери ≥2% до нескольких внешних адресов: проблема на выходе хостера backend в интернет."; elif [ $bl -eq 1 ]; then fnd 1 b2n "С backend потери ≥2% до одного из внешних адресов: возможна проблема маршрута до него."; else fnd 0 b2n "С backend внешние адреса отвечают без потерь."; fi; fi
@@ -1691,9 +1705,9 @@ analyze() {
     if [ -n "$ct" ] && [ -n "$ctm" ] && [ "$ctm" -gt 0 ] && awk -v a="$ct" -v b="$ctm" 'BEGIN { exit !(a > b * 0.8) }'; then fnd 2 $seg "$HN: таблица conntrack заполнена на $((ct * 100 / ctm))% ($ct из $ctm)."; fi
     local qd rc rmx; qd=$(kvget "$f" qdisc_dev); rc=$(kvn "$f" ring_cur); rmx=$(kvn "$f" ring_max)
     if [ "$cc" = bbr ] && [ -n "${qd// /}" ]; then
-      case " $qd " in *" fq "*) : ;; *) fnd 1 $seg "$HN: BBR включён, но на сетевом интерфейсе работает qdisc «${qd% }», а не fq: нет pacing в ядре, скорость на потерях и upload хуже. Исправляется в ratburrow 4.25 (применить настройки сети)." ;; esac
+      case " $qd " in *" fq "*) : ;; *) fnd 1 $seg "$HN: BBR включён, но на сетевом интерфейсе работает qdisc «${qd% }», а не fq: pacing BBR может работать не оптимально. Проверьте фактический qdisc и настройки сетевого стека; скрипт не может подтвердить, какая версия установщика применяла настройки." ;; esac
     fi
-    if [ -n "$rc" ] && [ -n "$rmx" ] && [ "$rmx" -gt "$rc" ] && [ "$(gv "SV_${h}_nic" 0)" -gt 0 ]; then fnd 1 $seg "$HN: кольцо приёма сетевой карты ${rc} при максимуме ${rmx}, а за тест были потери на интерфейсе: кольцо можно увеличить (ethtool -G). Исправляется в ratburrow 4.25."; fi
+    if [ -n "$rc" ] && [ -n "$rmx" ] && [ "$rmx" -gt "$rc" ] && [ "$(gv "SV_${h}_nic" 0)" -gt 0 ]; then fnd 1 $seg "$HN: кольцо приёма сетевой карты ${rc} при максимуме ${rmx}, а за тест были ошибки/потери интерфейса: можно проверить возможность увеличения кольца (ethtool -G); само по себе меньшее кольцо не доказывает причину потерь."; fi
     if [ -n "$cc" ] && [ "$cc" != bbr ]; then fnd 1 $seg "$HN: алгоритм перегрузки TCP «$cc», а не bbr: на каналах с потерями скорость заметно ниже."; fi
     if [ -n "$svc" ]; then fnd 2 $seg "$HN: не работают службы: ${svc}."; fi
     if [ -n "$fl" ] && [ "$fl" -gt 0 ] && [ -n "$fr" ]; then
@@ -1881,10 +1895,15 @@ done
 fmt1() { awk -v a="$1" 'BEGIN { printf "%.0f", a + 0 }'; }
 pen() { SC_SPEED=$((SC_SPEED - $1)); }
 SC_SPEED=100; SC_STEALTH=100; STEALTH_KNOWN=0
-# штрафы за находки по участкам (проблемы клиента вычитаются слабее: они не вина серверов)
-for i in "${!F_SEV[@]}"; do
-  case "${F_SEG[$i]}" in client) m=1 ;; *) m=2 ;; esac
-  case "${F_SEV[$i]}" in 2) pen $((9 * m)) ;; 1) pen $((3 * m)) ;; esac
+# Штрафуем по одному разу за участок и только по максимальной серьёзности:
+# несколько связанных симптомов одного узкого места не должны обрушать оценку повторно.
+for seg in client c2r rhost r2b bhost b2n chain; do
+  maxsev=0
+  for i in "${!F_SEV[@]}"; do
+    if [ "${F_SEG[$i]}" = "$seg" ] && [ "${F_SEV[$i]}" -gt "$maxsev" ]; then maxsev=${F_SEV[$i]}; fi
+  done
+  case "$seg" in client) m=1 ;; *) m=2 ;; esac
+  case "$maxsev" in 2) pen $((9 * m)) ;; 1) pen $((3 * m)) ;; esac
 done
 cd1=$(kvget "$TMPD/bench.out" down1); cd4=$(kvget "$TMPD/bench.out" down4); cu1=$(kvget "$TMPD/bench.out" up1)
 cdn=""; [ -n "$cd4" ] && cdn=$cd4; [ -z "$cdn" ] && cdn=$cd1
