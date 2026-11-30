@@ -1277,7 +1277,7 @@ if have curl; then
     emit "    успешно ${tok} из ${tn}, connect: min ${tmin} / avg ${tavg} / max ${tmax} / p95 ${tp95} мс, джиттер ${tsd} мс, медленных (>0.9 с): ${tslow}"
     sv=0; if [ "$tn" -gt 0 ]; then pf=$(awk -v f="$tfail" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / n }'); sv=$(tcp_sev "$pf"); fi
     ps=$(awk -v f="$tslow" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / (n ? n : 1) }')
-    if [ "$id" = backendssh ] && [ "$BK_MODE" != direct ]; then
+    if [ "$id" = backendssh ] && [ "$BK_MODE" = via ]; then
       emit "  ${B}▸${R} ${lbl}: $(chip info "ОЖИДАЕМО ЗАКРЫТ") прямой SSH на BACKEND закрыт; доступ проверен через RELAY, отказ не является потерей на пути клиента."
     else
       c=$(sevcol "$sv"); emit "  ${B}▸${R} ${lbl}: отказов ${c}${pf:-0}%${R}, потерянных SYN (оценка по повторам) ${ps}%"
@@ -1546,7 +1546,7 @@ analyze() {
     pf=$(awk -v f="$tfail" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / n }'); sv=$(tcp_sev "$pf")
     ps=$(awk -v f="$tslow" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / n }')
     local seg=c2r lbl="relay:443"; case $tpid in relayssh) lbl="relay:$RELAY_PORT" ;; backendssh) lbl="backend:$BACKEND_PORT (прямой путь, справочно)" ;; esac
-    if [ "$tpid" = backendssh ] && [ "$BK_MODE" != direct ]; then
+    if [ "$tpid" = backendssh ] && [ "$BK_MODE" = via ]; then
       : # BACKEND намеренно закрыт снаружи; доступ через RELAY уже проверен отдельно.
     else
       if [ "$sv" -gt 0 ]; then fnd "$sv" $seg "TCP-соединения к ${lbl}: отказов ${pf}% из ${tn}$(fgt "$pf" 99 && echo ' (порт не отвечает совсем)'). Это реальные потери на пути (SYN не доходит или не возвращается), для TCP это хуже, чем ICMP."; fi
