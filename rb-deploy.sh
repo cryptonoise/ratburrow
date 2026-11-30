@@ -2273,7 +2273,14 @@ case "$cmd" in
     want=$(sed -n 's/^SHA2-256= *//p' "$NEWD/x.dgst" | head -n1 | tr -d '[:space:]'); have=$(sha256sum "$NEWD/x.zip" | awk '{print $1}')
     [ -n "$want" ] && [ "$want" = "$have" ] || { echo "контрольная сумма $V не совпала" >&2; exit 1; }
     unzip -oq "$NEWD/x.zip" xray -d "$NEWD"; chmod 755 "$NEWD/xray"
-    "$NEWD/xray" run -test -c /usr/local/x-ui/bin/config.json >/dev/null 2>&1 || { echo "текущий конфиг Xray не проходит проверку версией $V" >&2; exit 1; }
+    # GeoIP/GeoSite-файлы 3x-ui лежат рядом с установленным Xray, а новый бинарник — во временном каталоге.
+    # Явно указываем каталог ресурсов, иначе конфиги с geoip:/geosite: не пройдут проверку.
+    test_log="$NEWD/config-test.log"
+    if ! XRAY_LOCATION_ASSET="$(dirname "$BIN")" "$NEWD/xray" run -test -c /usr/local/x-ui/bin/config.json >"$test_log" 2>&1; then
+      echo "текущий конфиг Xray не проходит проверку версией $V:" >&2
+      if [ -s "$test_log" ]; then sed -n '1,120p' "$test_log" >&2; else echo "Xray не вывел диагностических сообщений" >&2; fi
+      exit 1
+    fi
     if [ -x /usr/local/bin/chain-failclosed ]; then
       rc=0; CHAIN_XRAY_BIN="$NEWD/xray" /usr/local/bin/chain-failclosed --quiet || rc=$?
       [ "$rc" -eq 1 ] && { echo "на версии $V без моста трафик выходит с IP RELAY — обновление отменено" >&2; inc "обновление Xray" "версия $V отклонена: утечка без моста" "проверка chain-failclosed на новой версии вернула «выход есть»"; exit 1; }
