@@ -473,8 +473,11 @@ f_nic() {
       ifconfig "$DEV" | grep -E 'mtu|media|status|options'
       if have wdutil && [ $IS_ROOT -eq 1 ]; then
         echo "— Wi-Fi (wdutil):"
-        wdutil info 2>/dev/null | grep -E 'SSID|RSSI|Noise|Tx Rate|Channel|PHY Mode' | grep -vE 'RSSI +: 0 dBm|Supported Channels' | head -n 10
-        local r n; r=$(wdutil info 2>/dev/null | awk '/RSSI/ && $3 != 0 { print $3; exit }'); n=$(wdutil info 2>/dev/null | awk '/Noise/ { print $3; exit }')
+        local wi r n
+        wi=$(wdutil info 2>/dev/null)
+        printf '%s\n' "$wi" | grep -E 'SSID|RSSI|Noise|Tx Rate|Channel|PHY Mode' | grep -vE 'RSSI +: 0 dBm|Supported Channels' | head -n 10
+        r=$(printf '%s\n' "$wi" | awk '/RSSI/ && $3 != 0 { print $3; exit }')
+        n=$(printf '%s\n' "$wi" | awk '/Noise/ { print $3; exit }')
         [ -n "$r" ] && echo "#KV rssi=$r" && echo "#KV noise=${n:-0}"
       fi
       echo; sysctl net.inet.tcp.delayed_ack net.inet.tcp.sendspace net.inet.tcp.recvspace net.inet.tcp.mssdflt 2>&1 ;;
@@ -1415,8 +1418,8 @@ fi
 
 # ───────────────────────── 8. цепочка через Xray ─────────────────────────
 if [ $RELAY_OK -eq 1 ]; then
-  section "Цепочка целиком: nginx → туннель → BACKEND → интернет (временный клиент Xray на RELAY)"
-  note "Тест как у chain-test, но с замером скорости. Участок клиент ↔ relay сюда не входит: он измерен выше."
+  section "RELAY → BACKEND → интернет: тест Xray-цепочки через nginx"
+  note "Временный Xray-клиент запускается на RELAY и проверяет путь RELAY → BACKEND → интернет. Участок клиент → RELAY сюда не входит; его скорость отдельно измеряется по SSH, а TCP/TLS-доступность RELAY:443 проверяется отдельно."
   rx rs R_WATCH_START >/dev/null 2>&1
   [ $BACKEND_OK -eq 1 ] && rx bs R_WATCH_START >/dev/null 2>&1
   run "Сквозной тест через Xray на RELAY: через nginx и напрямую в inbound" "rx rs R_BENCH" "ssh root@relay: временный xray-клиент → 127.0.0.1:443 (nginx) и → 127.0.0.1:21443 (минуя nginx), curl через socks5" '^(—|выходной|задержка|через цепочку|минуя|подключение)'
@@ -1714,6 +1717,10 @@ analyze() {
       if fgt "$fr" 5; then fnd 2 $seg "$HN: у живых соединений на 443 повторно передано ${fr}% байт (${fl} соединений): потери на пути к клиентам или к другому серверу цепочки."
       elif fgt "$fr" 2; then fnd 1 $seg "$HN: у живых соединений на 443 повторно передано ${fr}% байт (${fl} соединений)."; fi
     fi
+    local udp_rcvbuf; udp_rcvbuf=$(gv "SV_${h}_udp" 0)
+    if [ "${udp_rcvbuf:-0}" -gt 0 ]; then
+      fnd 1 $seg "$HN: за время теста вырос UDP RcvbufErrors на ${udp_rcvbuf}: ядро не смогло поместить часть входящих UDP-пакетов в socket buffer. Нужно определить источник UDP (например, DNS/QUIC/Xray); сам счётчик не доказывает, что достаточно просто увеличить буфер."
+    fi
     local rp; rp=$(gv "SV_${h}_pct" "")
     if [ -n "$rp" ]; then
       if fgt "$rp" 4; then fnd 2 $seg "$HN: за время теста повторно передано ${rp}% TCP-сегментов: потери на пути от этого сервера."
@@ -1865,7 +1872,7 @@ segline rhost "RELAY (сервер)" ""
 segline r2b "RELAY ↔ BACKEND (участок 2)" "$detail_r2b"
 segline bhost "BACKEND (сервер)" ""
 segline b2n "BACKEND → ИНТЕРНЕТ (участок 3)" "$detail_b2n"
-segline chain "ЦЕПОЧКА ЦЕЛИКОМ (Xray на RELAY)" "$detail_chain"
+segline chain "RELAY → BACKEND → ИНТЕРНЕТ (Xray)" "$detail_chain"
 
 seg_name() {
   case "$1" in client) echo "клиент" ;; c2r) echo "клиент→relay" ;; rhost) echo "relay" ;; r2b) echo "relay↔backend" ;; bhost) echo "backend" ;; b2n) echo "backend→интернет" ;; chain) echo "цепочка" ;; *) echo "$1" ;; esac
