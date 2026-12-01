@@ -19,7 +19,7 @@ if [ ! -t 0 ] && [ -z "${RB_SELF:-}" ]; then
 fi
 [ -n "${RB_SELF:-}" ] && rm -f "$RB_SELF"
 
-RB_VERSION="2.9"
+RB_VERSION="3.0"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -89,12 +89,14 @@ RAW="$TMPD/report.raw"; REPORT_OK=0; REPORT_DONE=0; REPORT_PATH=""; AWK_PID=""
 report_start() {
   : >"$RAW"
   mkfifo "$TMPD/out.fifo" 2>/dev/null || return 0
-  awk -v raw="$RAW" '{ if (substr($0, 1, 1) == "\001") { print substr($0, 2) >> raw; fflush(raw) } else { print; fflush(); print >> raw; fflush(raw) } }' <"$TMPD/out.fifo" >&3 &
+  awk -v raw="$RAW" '{ c = substr($0, 1, 1); if (c == "\001") { print substr($0, 2) >> raw; fflush(raw) } else if (c == "\002") { print substr($0, 2); fflush() } else { print; fflush(); print >> raw; fflush(raw) } }' <"$TMPD/out.fifo" >&3 &
   AWK_PID=$!
   exec >"$TMPD/out.fifo"
   REPORT_OK=1
 }
 rawo() { if [ "$REPORT_OK" = 1 ]; then awk '{ print "\001" $0 }'; else cat >/dev/null; fi; }
+# строки только для экрана: в файле отчёта они уже есть в сыром выводе
+scro() { if [ "$REPORT_OK" = 1 ]; then awk '{ print "\002" $0 }'; else cat; fi; }
 report_dir() {
   local uh d; uh=$(user_home)
   if [ $PLAT = win ] && [ -n "${USERPROFILE:-}" ] && have cygpath; then d="$(cygpath -u "$USERPROFILE")/Downloads"; else d="$uh/Downloads"; fi
@@ -170,7 +172,7 @@ show_out() {
 raw_card() {
   local file="$1" shown="$2" scr="${3:-}"
   { printf '$ %s\n' "$shown"; sed 's/\r$//' "$file" | grep -v '^#KV '; } | rawo
-  [ -n "$scr" ] && sed 's/\r$//' "$file" | grep -v '^#KV ' | grep -E -- "$scr" | head -n 60 | sed 's/^ *//; s/^/    /'
+  [ -n "$scr" ] && sed 's/\r$//' "$file" | grep -v '^#KV ' | grep -E -- "$scr" | head -n 60 | sed 's/^ *//; s/^/    /' | scro
   return 0
 }
 
@@ -297,6 +299,8 @@ loss_sev() {
 }
 
 tcp_sev() { if fgt "$1" 2; then echo 2; elif fgt "$1" 0.5; then echo 1; else echo 0; fi; }
+# повторные передачи у BBR при нормальной работе доходят до ~1-2%: предупреждаем с 2%, проблема с 5%
+retr_sev() { if fgt "$1" 5; then echo 2; elif fgt "$1" 2; then echo 1; else echo 0; fi; }
 ping_cmd() {
   local n=$1 ip=$2 sz="${3:-}"
   case $PLAT in
@@ -391,6 +395,7 @@ mtr_false_pos() {
 mtr_line() {
   local name="$1" label="$2" res st fin hop hip hloss last lab
   res=$(mtr_analyze "$3"); IFS='|' read -r st fin hop hip hloss last <<<"$res"
+  label="${label% (маршрут)}"
   lab=$(padc "$label (маршрут)" 30)
   case "$st" in
     loss)
@@ -716,6 +721,12 @@ echo "#KV swap_used=${s##* }"
 echo "#KV cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
 echo "#KV qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)"
 echo "#KV qdisc_dev=${qdn}"
+offv=""
+if command -v ethtool >/dev/null 2>&1; then
+  offv=$(ethtool -k "$dev" 2>/dev/null | awk '/^tcp-segmentation-offload:/ { n = "tso" } /^generic-segmentation-offload:/ { n = "gso" } /^generic-receive-offload:/ { n = "gro" } n { v = $2; if (index($0, "[fixed]")) v = v "-fixed"; printf "%s=%s ", n, v; n = "" }')
+  [ -n "$offv" ] && echo "оффлоады сетевой карты: $offv"
+fi
+echo "#KV offload=${offv}"
 echo "#KV ring_cur=${ringc}"
 echo "#KV ring_max=${ringm}"
 echo "#KV busy=$bzp"
@@ -786,7 +797,7 @@ D=$(get DOMAIN); BIP=$(get BACKEND_IP)
 xray=$(ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | head -n1)
 if [ -z "$D" ] || [ ! -x "$xray" ]; then echo "нет данных установки RatBurrow или Xray из 3x-ui: сквозной тест пропущен"; echo "#KV skipped=1"; exit 0; fi
 tmp=$(mktemp -d); PID=""; PID2=""
-trap '[ -n "$PID" ] && kill $PID 2>/dev/null; [ -n "$PID2" ] && kill $PID2 2>/dev/null; rm -rf "$tmp"' EXIT
+trap '[ -n "$PID" ] && kill $PID 2>/dev/null; [ -n "$PID2" ] && kill $PID2 2>/dev/null; rm -rf "$tmp" /tmp/.rb-bench.pids' EXIT
 python3 - "$D" "$tmp/c.json" "$tmp/c2.json" <<'PY' || { echo "не удалось прочитать инбаунд пользователей из базы 3x-ui"; echo "#KV skipped=1"; exit 0; }
 import json, sqlite3, sys
 domain, out, out2 = sys.argv[1:4]
@@ -808,44 +819,85 @@ PY
 PID=$!
 "$xray" run -c "$tmp/c2.json" >"$tmp/x2.log" 2>&1 </dev/null &
 PID2=$!
+# PID тестовых клиентов Xray: сэмплер CPU вычитает их из нагрузки relay (в настоящей схеме клиент работает не на relay)
+echo "$PID $PID2" >/tmp/.rb-bench.pids
+rm -f /tmp/.rb-phase.log
 sleep 2
 mb() { awk -v b="$1" 'BEGIN { printf "%.1f", b * 8 / 1000000 }'; }
+now() { date +%s.%N; }
 cdown() { local r; r=$(curl -s -o /dev/null -m 25 -x "socks5h://127.0.0.1:$1" -w '%{speed_download} %{http_code}' 'https://speed.cloudflare.com/__down?bytes=90000000' 2>/dev/null); [ "${r##* }" = 200 ] && echo "${r%% *}"; }
-cdown4() {
-  local i pids=""
-  i=1
-  while [ "$i" -le "$max_streams" ]; do ( curl -s -o /dev/null -m 25 -x "socks5h://127.0.0.1:$1" -w '%{speed_download}\n' 'https://speed.cloudflare.com/__down?bytes=52428800' >"$tmp/d.$i" 2>/dev/null ) & pids="$pids $!"; i=$((i + 1)); done
+cdownN() {
+  local i=1 pids=""
+  while [ "$i" -le "$max_streams" ]; do ( curl -s -o /dev/null -m 25 -x "socks5h://127.0.0.1:$1" -w '%{http_code} %{speed_download}\n' 'https://speed.cloudflare.com/__down?bytes=50000000' >"$tmp/d.$i" 2>/dev/null ) & pids="$pids $!"; i=$((i + 1)); done
   wait $pids
-  cat "$tmp"/d.* 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; rm -f "$tmp"/d.*
+  cat "$tmp"/d.* 2>/dev/null | awk '$1 == 200 { s += $2 } END { if (s > 0) print s }'; rm -f "$tmp"/d.*
 }
-cup() { head -c 20971520 /dev/zero 2>/dev/null | curl -s -o /dev/null -m 45 -x "socks5h://127.0.0.1:$1" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{speed_upload}' 'https://speed.cloudflare.com/__up' 2>/dev/null; }
-bigger() { awk -v a="${1:-0}" -v b="${2:-0}" 'BEGIN { print (a + 0 > b + 0) ? a : b }'; }
+cup() { head -c 20971520 /dev/zero 2>/dev/null | curl -s -o /dev/null -m 45 -x "socks5h://127.0.0.1:$1" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{speed_upload} %{http_code}' 'https://speed.cloudflare.com/__up' 2>/dev/null | awk '$2 == 200 { print $1 }'; }
+cupN() {
+  local i=1 pids=""
+  while [ "$i" -le "$max_streams" ]; do ( head -c 12582912 /dev/zero 2>/dev/null | curl -s -o /dev/null -m 45 -x "socks5h://127.0.0.1:$1" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} %{speed_upload}\n' 'https://speed.cloudflare.com/__up' >"$tmp/u.$i" 2>/dev/null ) & pids="$pids $!"; i=$((i + 1)); done
+  wait $pids
+  cat "$tmp"/u.* 2>/dev/null | awk '$1 == 200 { s += $2 } END { if (s > 0) print s }'; rm -f "$tmp"/u.*
+}
+med() { sort -n | awk '{ a[NR] = $1 } END { if (NR == 0) print ""; else if (NR % 2) print a[(NR + 1) / 2]; else printf "%.0f\n", (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
+# фаза: замер с отметкой времени для расчёта CPU по фазам (сэмплер читает /tmp/.rb-phase.log)
+phase() { # метка команда порт
+  local t0 t1 v
+  t0=$(now); v=$("$2" "$3"); t1=$(now)
+  [ -n "$v" ] && echo "P $1 $t0 $t1 $(mb "$v")" >>/tmp/.rb-phase.log
+  echo "$v"
+}
 
 echo "— путь 1: через nginx (127.0.0.1:443, TLS, HTTP/2), как ходят пользователи"
 ip=$(curl -4 -s --max-time 25 -x socks5h://127.0.0.1:21483 https://api.ipify.org | tr -d '[:space:]')
 echo "выходной IP цепочки: ${ip:-нет ответа} (должен быть IP BACKEND: ${BIP:-?})"
-echo "— задержка через цепочку (google generate_204, 6 запросов)"
 for i in 1 2 3 4 5 6; do
   curl -s -o /dev/null -m 15 -x socks5h://127.0.0.1:21483 -w '%{http_code} tcp=%{time_connect} ttfb=%{time_starttransfer} total=%{time_total}\n' https://www.google.com/generate_204
   sleep 0.3
-done | tee "$tmp/lat"
+done >"$tmp/lat"
 lat=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^ttfb=/) { sub(/ttfb=/, "", $i); s += $i; n++ } } END { if (n) printf "%.0f", s / n * 1000; else print 0 }' "$tmp/lat")
+latmax=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^ttfb=/) { sub(/ttfb=/, "", $i); if ($i + 0 > m) m = $i + 0 } } END { printf "%.0f", m * 1000 }' "$tmp/lat")
 code=$(tail -n 1 "$tmp/lat" | awk '{ print $1 }')
-echo "задержка до первого байта через цепочку: ${lat} мс (среднее из 6)"
-d1=$(cdown 21483)
-if [ -n "$d1" ]; then echo "через цепочку: скачивание, 1 поток (90 МБ / до 25 с): $(mb "$d1") Мбит/с"; else echo "через цепочку: скачивание, 1 поток: недоступно (отказ Cloudflare)"; fi
-s4=$(cdown4 21483)
-echo "через цепочку: скачивание, $max_streams поток(а/ов) (по 50 МБ): $(mb "$s4") Мбит/с суммарно"
-ua=$(cup 21483); ub=$(cup 21483); u1=$(bigger "$ua" "$ub")
-echo "через цепочку: загрузка, 1 поток (2 замера по 20 МБ): $(mb "${ua:-0}") / $(mb "${ub:-0}") Мбит/с"
+echo "задержка до первого байта через цепочку: ${lat} мс (среднее из 6, максимум ${latmax} мс)"
 
-echo "— путь 2: напрямую в inbound 127.0.0.1:21443, минуя nginx (без TLS)"
 ip2=$(curl -4 -s --max-time 15 -x socks5h://127.0.0.1:21484 https://api.ipify.org | tr -d '[:space:]')
+# прогрев: первые замеры идут по холодным соединениям туннеля и занижены, поэтому их отбрасываем
+echo "— прогрев туннеля (результаты не учитываются)"
+cup 21483 >/dev/null; cdown 21483 >/dev/null
+[ -n "$ip2" ] && { cup 21484 >/dev/null; cdown 21484 >/dev/null; }
+echo "— три раунда; порядок путей чередуется, чтобы разница не зависела от очередности"
+: >"$tmp/ng_up"; : >"$tmp/ng_dn"; : >"$tmp/dn_up"; : >"$tmp/dn_dn"
+pair_win=0; pair_n=0
+for rnd in 1 2 3; do
+  if [ $((rnd % 2)) -eq 1 ]; then order="ng dn"; else order="dn ng"; fi
+  for pth in $order; do
+    if [ "$pth" = ng ]; then port=21483; else port=21484; [ -n "$ip2" ] || continue; fi
+    u=$(phase "${pth}_up" cup $port); d=$(phase "${pth}_dn" cdown $port)
+    [ -n "$u" ] && echo "$u" >>"$tmp/${pth}_up"; [ -n "$d" ] && echo "$d" >>"$tmp/${pth}_dn"
+    eval "r${rnd}_${pth}_u=\"$u\"; r${rnd}_${pth}_d=\"$d\""
+  done
+  if [ -n "$ip2" ]; then
+    eval "a=\$r${rnd}_ng_u; b=\$r${rnd}_dn_u"
+    if [ -n "$a" ] && [ -n "$b" ]; then pair_n=$((pair_n + 1)); awk -v a="$a" -v b="$b" 'BEGIN { exit !(b > a * 1.3) }' && pair_win=$((pair_win + 1)); fi
+  fi
+done
+list() { awk '{ printf "%s%.1f", (NR > 1 ? " / " : ""), $1 * 8 / 1000000 }' "$1"; }
+ng_up=$(med <"$tmp/ng_up"); ng_dn=$(med <"$tmp/ng_dn")
+echo "через nginx:  скачивание, 1 поток: $([ -n "$ng_dn" ] && echo "$(mb "$ng_dn") Мбит/с (медиана; замеры $(list "$tmp/ng_dn"))" || echo недоступно)"
+echo "через nginx:  загрузка, 1 поток: $([ -n "$ng_up" ] && echo "$(mb "$ng_up") Мбит/с (медиана; замеры $(list "$tmp/ng_up"))" || echo недоступно)"
+sN=$(phase ng_dnN cdownN 21483)
+echo "через nginx:  скачивание, $max_streams потока(ов) (по 50 МБ): $([ -n "$sN" ] && echo "$(mb "$sN") Мбит/с суммарно" || echo недоступно)"
+uN=$(phase ng_upN cupN 21483)
+echo "через nginx:  загрузка, $max_streams потока(ов) (по 12 МБ): $([ -n "$uN" ] && echo "$(mb "$uN") Мбит/с суммарно" || echo недоступно)"
 if [ -n "$ip2" ]; then
-  dd1=$(cdown 21484); da=$(cup 21484); db2=$(cup 21484); du1=$(bigger "$da" "$db2")
-  echo "минуя nginx: скачивание, 1 поток: $([ -n "$dd1" ] && echo "$(mb "$dd1") Мбит/с" || echo недоступно); загрузка, 1 поток (2 замера): $(mb "${da:-0}") / $(mb "${db2:-0}") Мбит/с"
-  [ -n "$dd1" ] && echo "#KV dn_down1=$(mb "$dd1")"
-  echo "#KV dn_up1=$(mb "${du1:-0}")"
+  dn_up=$(med <"$tmp/dn_up"); dn_dn=$(med <"$tmp/dn_dn")
+  echo "— путь 2: напрямую в inbound 127.0.0.1:21443, минуя nginx (без TLS)"
+  echo "минуя nginx:  скачивание, 1 поток: $([ -n "$dn_dn" ] && echo "$(mb "$dn_dn") Мбит/с (медиана; замеры $(list "$tmp/dn_dn"))" || echo недоступно)"
+  echo "минуя nginx:  загрузка, 1 поток: $([ -n "$dn_up" ] && echo "$(mb "$dn_up") Мбит/с (медиана; замеры $(list "$tmp/dn_up"))" || echo недоступно)"
+  echo "быстрее минуя nginx более чем на 30% (загрузка): в $pair_win из $pair_n раундов"
+  [ -n "$dn_dn" ] && echo "#KV dn_down1=$(mb "$dn_dn")"
+  [ -n "$dn_up" ] && echo "#KV dn_up1=$(mb "$dn_up")"
+  echo "#KV pair_win=$pair_win"; echo "#KV pair_n=$pair_n"
 else
   echo "подключение напрямую к inbound 21443 не удалось (возможно, он принимает только TLS): сравнение с nginx пропущено"
   echo "#KV dn_skipped=1"
@@ -853,24 +905,67 @@ fi
 echo "#KV exit_ip=${ip}"
 echo "#KV backend_ip=${BIP}"
 echo "#KV lat_ttfb=${lat}"
+echo "#KV lat_max=${latmax}"
 echo "#KV code=${code}"
-[ -n "$d1" ] && echo "#KV down1=$(mb "$d1")"
-echo "#KV down4=$(mb "$s4")"
-echo "#KV up1=$(mb "${u1:-0}")"
+[ -n "$ng_dn" ] && echo "#KV down1=$(mb "$ng_dn")"
+[ -n "$sN" ] && echo "#KV down4=$(mb "$sN")"
+[ -n "$ng_up" ] && echo "#KV up1=$(mb "$ng_up")"
+[ -n "$uN" ] && echo "#KV upN=$(mb "$uN")"
+[ -s "$tmp/ng_up" ] && echo "#KV up1_min=$(sort -n "$tmp/ng_up" | head -n1 | awk '{ printf "%.1f", $1 * 8 / 1000000 }')" && echo "#KV up1_max=$(sort -n "$tmp/ng_up" | tail -n1 | awk '{ printf "%.1f", $1 * 8 / 1000000 }')"
+echo "#KV streams=$max_streams"
+EOS
+
+# Захват пакетов на BACKEND от адреса клиента: приходят ли его SYN и ICMP, отвечает ли BACKEND. Отличает блокировку на пути от firewall BACKEND.
+IFS= read -r -d '' R_SYNWATCH <<'EOS'
+cip=$1; dur=${2:-45}
+command -v python3 >/dev/null 2>&1 || { echo "на сервере нет python3: захват пакетов невозможен"; echo "#KV sw_skipped=1"; exit 0; }
+python3 - "$cip" "$dur" <<'PY'
+import socket, struct, sys, time
+cip = socket.inet_aton(sys.argv[1]); dur = float(sys.argv[2])
+try:
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+except Exception as e:
+    print("захват пакетов недоступен: %s" % e); print("#KV sw_skipped=1"); sys.exit(0)
+s.settimeout(0.5)
+end = time.time() + dur
+syn_in = {}; icmp_in = 0; repl_tcp = 0; repl_icmp = 0
+while time.time() < end:
+    try: pkt = s.recv(65535)
+    except socket.timeout: continue
+    if len(pkt) < 34 or pkt[12:14] != b"\x08\x00": continue
+    ihl = (pkt[14] & 15) * 4; proto = pkt[23]; src = pkt[26:30]; dst = pkt[30:34]; off = 14 + ihl
+    if src == cip:
+        if proto == 6 and len(pkt) >= off + 14:
+            dport = struct.unpack("!H", pkt[off + 2:off + 4])[0]; fl = pkt[off + 13]
+            if fl & 0x12 == 0x02: syn_in[dport] = syn_in.get(dport, 0) + 1
+        elif proto == 1 and len(pkt) > off and pkt[off] == 8: icmp_in += 1
+    elif dst == cip:
+        if proto == 6 and len(pkt) >= off + 14:
+            fl = pkt[off + 13]
+            if fl & 0x12 == 0x12 or fl & 0x04: repl_tcp += 1
+        elif proto == 1 and len(pkt) > off and pkt[off] in (0, 3): repl_icmp += 1
+ports = ", ".join("%d×%d" % (p, c) for p, c in sorted(syn_in.items()))
+print("за %.0f с на BACKEND от %s: TCP SYN — %d (порты: %s), ICMP echo — %d" % (dur, sys.argv[1], sum(syn_in.values()), ports or "нет", icmp_in))
+print("ответов BACKEND этому адресу: TCP SYN-ACK или RST — %d, ICMP — %d" % (repl_tcp, repl_icmp))
+print("#KV sw_syn=%d\n#KV sw_icmp=%d\n#KV sw_rtcp=%d\n#KV sw_ricmp=%d\n#KV sw_ports=%s" % (sum(syn_in.values()), icmp_in, repl_tcp, repl_icmp, ports.replace(" ", "")))
+PY
 EOS
 
 IFS= read -r -d '' R_WATCH_START <<'EOS'
-# фоновый сэмплер: раз в секунду пишет счётчики CPU и тики процессов xray и nginx (до 150 с)
-f=/tmp/.st-watch
+
+# фоновый сэмплер: раз в секунду пишет время, счётчики CPU и тики процессов xray, nginx и тестового клиента (до 240 с)
+f=/tmp/.rb-watch
 [ -f $f.pid ] && kill "$(cat $f.pid 2>/dev/null)" 2>/dev/null
 rm -f $f.log $f.pid
 cat >$f.sh <<'SMP'
 n=0
-while [ $n -lt 150 ]; do
+while [ $n -lt 240 ]; do
   read -r _ u ni sy id w q sq st _ </proc/stat
   xt=$(for p in $(pgrep -f 'xray-linux' 2>/dev/null); do cat /proc/$p/stat 2>/dev/null; done | awk '{ s += $14 + $15 } END { print s + 0 }')
   nt=$(for p in $(pgrep -x nginx 2>/dev/null); do cat /proc/$p/stat 2>/dev/null; done | awk '{ s += $14 + $15 } END { print s + 0 }')
-  echo "$u $ni $sy $id $w $q $sq $st $xt $nt" >>/tmp/.st-watch.log
+  cl=0
+  if [ -s /tmp/.rb-bench.pids ]; then cl=$(for p in $(cat /tmp/.rb-bench.pids 2>/dev/null); do cat /proc/$p/stat 2>/dev/null; done | awk '{ s += $14 + $15 } END { print s + 0 }'); fi
+  echo "$(date +%s.%N) $u $ni $sy $id $w $q $sq $st $xt $nt $cl" >>/tmp/.rb-watch.log
   n=$((n + 1)); sleep 1
 done
 SMP
@@ -878,20 +973,25 @@ SMP
 EOS
 
 IFS= read -r -d '' R_WATCH_STOP <<'EOS'
-role=$1; f=/tmp/.st-watch
+role=$1; f=/tmp/.rb-watch
 [ -f $f.pid ] && kill "$(cat $f.pid 2>/dev/null)" 2>/dev/null
 cores=$(nproc 2>/dev/null || echo 1); hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
-if [ ! -s $f.log ]; then echo "нет данных сэмплера"; rm -f $f.log $f.pid $f.sh; exit 0; fi
-awk -v cores="$cores" -v hz="$hz" -v role="$role" '
-  { n++; for (i = 1; i <= 10; i++) v[n, i] = $i }
+if [ ! -s $f.log ]; then echo "нет данных сэмплера"; rm -f $f.log $f.pid $f.sh /tmp/.rb-phase.log; exit 0; fi
+ph=/tmp/.rb-phase.log; [ -s "$ph" ] || ph=/dev/null
+awk -v cores="$cores" -v hz="$hz" -v role="$role" -v phf="$ph" '
+  function med(arr, n,   i, j, t, a) { for (i = 1; i <= n; i++) a[i] = arr[i]
+    for (i = 2; i <= n; i++) { t = a[i]; for (j = i - 1; j >= 1 && a[j] > t; j--) a[j + 1] = a[j]; a[j + 1] = t }
+    return (n % 2) ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2 }
+  { n++; for (i = 1; i <= 12; i++) v[n, i] = $i }
   END {
     if (n < 7) { print "слишком короткий замер CPU"; exit }
     for (k = 2; k <= n; k++) {
-      t = 0; for (i = 1; i <= 8; i++) t += v[k, i] - v[k - 1, i]; if (t < 1) t = 1
-      T[k] = t; I[k] = (v[k, 4] - v[k - 1, 4]) + (v[k, 5] - v[k - 1, 5])
-      US[k] = (v[k, 1] - v[k - 1, 1]) + (v[k, 2] - v[k - 1, 2]); SY[k] = v[k, 3] - v[k - 1, 3]
-      SQ[k] = (v[k, 6] - v[k - 1, 6]) + (v[k, 7] - v[k - 1, 7]); ST[k] = v[k, 8] - v[k - 1, 8]
-      X[k] = v[k, 9] - v[k - 1, 9]; G[k] = v[k, 10] - v[k - 1, 10]
+      t = 0; for (i = 2; i <= 9; i++) t += v[k, i] - v[k - 1, i]; if (t < 1) t = 1
+      T[k] = t; I[k] = (v[k, 5] - v[k - 1, 5]) + (v[k, 6] - v[k - 1, 6])
+      US[k] = (v[k, 2] - v[k - 1, 2]) + (v[k, 3] - v[k - 1, 3]); SY[k] = v[k, 4] - v[k - 1, 4]
+      SQ[k] = (v[k, 7] - v[k - 1, 7]) + (v[k, 8] - v[k - 1, 8]); ST[k] = v[k, 9] - v[k - 1, 9]
+      X[k] = v[k, 10] - v[k - 1, 10]; G[k] = v[k, 11] - v[k - 1, 11]; C[k] = v[k, 12] - v[k - 1, 12]
+      E[k] = (v[k, 1] + v[k - 1, 1]) / 2
       if ((T[k] - I[k]) * 100 / T[k] >= 90) hot++
     }
     best = -1; bk = 0
@@ -899,14 +999,39 @@ awk -v cores="$cores" -v hz="$hz" -v role="$role" '
       t = 0; b = 0; for (j = k - 4; j <= k; j++) { t += T[j]; b += T[j] - I[j] }
       pc = b * 100 / t; if (pc > best) { best = pc; bk = k }
     }
-    t = 0; us = 0; sy = 0; sq = 0; st = 0; xr = 0; ng = 0
-    for (j = bk - 4; j <= bk; j++) { t += T[j]; us += US[j]; sy += SY[j]; sq += SQ[j]; st += ST[j]; xr += X[j]; ng += G[j] }
+    t = 0; us = 0; sy = 0; sq = 0; st = 0; xr = 0; ng = 0; cl = 0
+    for (j = bk - 4; j <= bk; j++) { t += T[j]; us += US[j]; sy += SY[j]; sq += SQ[j]; st += ST[j]; xr += X[j]; ng += G[j]; cl += C[j] }
+    clp = cl * 100 / (5 * hz * cores); srv = best - clp; if (srv < 0) srv = 0
+    srvx = (xr - cl) * 100 / (5 * hz); if (srvx < 0) srvx = 0
     printf "%s: пик за 5 с — CPU занят %.0f%% (user %.0f%%, system %.0f%%, softirq %.0f%%, steal %.0f%%)\n", role, best, us * 100 / t, sy * 100 / t, sq * 100 / t, st * 100 / t
-    printf "    процессы в пике: xray %.0f%% одного ядра, nginx %.0f%% одного ядра (ядер: %d)\n", xr * 100 / (5 * hz), ng * 100 / (5 * hz), cores
+    printf "    процессы в пике (доля одного ядра): серверный xray %.0f%%, nginx %.0f%%, тестовый Xray-клиент %.0f%% (ядер: %d)\n", srvx, ng * 100 / (5 * hz), cl * 100 / (5 * hz), cores
+    if (cl > 0) printf "    тестовый клиент работает на самом relay (в настоящей схеме он на устройстве клиента): оценка нагрузки сервера без него ≈ %.0f%%\n", srv
     printf "    секунд с загрузкой CPU ≥90%%: %d из %d\n", hot, n - 1
-    printf "#KV cpu_peak=%.0f\n#KV cpu_xray=%.0f\n#KV cpu_nginx=%.0f\n#KV cpu_softirq=%.0f\n#KV cpu_hot=%d\n#KV cpu_secs=%d\n", best, xr * 100 / (5 * hz), ng * 100 / (5 * hz), sq * 100 / t, hot, n - 1
+    printf "#KV cpu_peak=%.0f\n#KV cpu_client=%.0f\n#KV cpu_server_est=%.0f\n#KV cpu_xray=%.0f\n#KV cpu_nginx=%.0f\n#KV cpu_softirq=%.0f\n#KV cpu_system=%.0f\n#KV cpu_hot=%d\n#KV cpu_secs=%d\n", best, clp, srv, srvx, ng * 100 / (5 * hz), sq * 100 / t, sy * 100 / t, hot, n - 1
+    # CPU по фазам теста: нагрузка сервера и оценка потолка по процессору
+    np = 0
+    while ((getline line < phf) > 0) { split(line, f, " "); if (f[1] != "P") continue; np++; PL[np] = f[2]; P0[np] = f[3]; P1[np] = f[4]; PM[np] = f[5] }
+    if (np > 0) {
+      for (q = 1; q <= np; q++) {
+        tt = 0; bb = 0; cc = 0; cnt = 0
+        for (k = 2; k <= n; k++) if (E[k] >= P0[q] + 0.5 && E[k] <= P1[q] - 0.3) { tt += T[k]; bb += T[k] - I[k]; cc += C[k]; cnt++ }
+        if (cnt < 2 || tt <= 0) continue
+        busy = bb * 100 / tt; cp = cc * 100 / (cnt * hz * cores); sv = busy - cp; if (sv < 1) sv = 1
+        L = PL[q]; if (!(L in NC)) { NC[L] = 0; ORD[++nl] = L }
+        NC[L]++; MB[L, NC[L]] = PM[q]; SV[L, NC[L]] = sv; CL[L, NC[L]] = cp; BU[L, NC[L]] = busy
+        if (PM[q] > 1) CE[L, NC[L]] = PM[q] * 100 / sv; else CE[L, NC[L]] = 0
+      }
+      if (nl > 0) print "    CPU по фазам теста (медиана по повторам): скорость → CPU сервера → оценка потолка по процессору"
+      for (a = 1; a <= nl; a++) {
+        L = ORD[a]; m = NC[L]
+        for (q = 1; q <= m; q++) { x1[q] = MB[L, q]; x2[q] = SV[L, q]; x3[q] = CE[L, q]; x4[q] = CL[L, q]; x5[q] = BU[L, q] }
+        mm = med(x1, m); ms = med(x2, m); mc = med(x3, m); mk = med(x4, m); mbz = med(x5, m)
+        printf "      %-8s %7.1f Мбит/с   CPU всего %3.0f%%, тестовый клиент %3.0f%%, сервер ≈ %3.0f%%   потолок ≈ %.0f Мбит/с\n", L, mm, mbz, mk, ms, mc
+        printf "#KV ph_%s_mbit=%.1f\n#KV ph_%s_srv=%.0f\n#KV ph_%s_ceil=%.0f\n", L, mm, L, ms, L, mc
+      }
+    }
   }' $f.log
-rm -f $f.log $f.pid $f.sh
+rm -f $f.log $f.pid $f.sh /tmp/.rb-phase.log
 EOS
 
 IFS= read -r -d '' R_SEG <<'EOS'
@@ -1040,23 +1165,27 @@ speed_path() {
   done
 }
 seg_test() {
-  local tag=$1 runner=$2 ip=$3 port=$4 r mbps mb
-  r=$(rx "$runner" R_SEG "$ip" "$port" 8 2>&1 | tail -n 1)
-  if ! [[ "$r" =~ ^[0-9.]+\ [0-9]+\ [0-9.]+$ ]]; then echo "  не удалось: ${r:-нет ответа}"; return 1; fi
-  mbps=${r%% *}; mb=$(pick_mb "$mbps" 1)
-  r=$(rx "$runner" R_SEG "$ip" "$port" "$mb" 2>&1 | tail -n 1)
-  if [[ "$r" =~ ^[0-9.]+\ [0-9]+\ [0-9.]+$ ]]; then
-    res_put "$tag" S "${r%% *}"
-    printf '  %s %8s Мбит/с   (%s МБ, %s с)\n' "$(padc "$5" 34)" "${r%% *}" "$(awk -v b="$(echo "$r" | awk '{print $2}')" 'BEGIN { printf "%.0f", b / 1048576 }')" "$(echo "$r" | awk '{print $3}')"
-  else echo "  не удалось: ${r:-нет ответа}"; fi
+  local tag=$1 runner=$2 ip=$3 port=$4 r mbps mb=8 k=0 t
+  while :; do
+    r=$(rx "$runner" R_SEG "$ip" "$port" "$mb" 2>&1 | tail -n 1); k=$((k + 1))
+    if ! [[ "$r" =~ ^[0-9.]+\ [0-9]+\ [0-9.]+$ ]]; then echo "  не удалось: ${r:-нет ответа}"; return 1; fi
+    t=${r##* }; mbps=${r%% *}
+    # замер короче 60% целевого времени не вышел из медленного старта TCP: повторяем с большим объёмом (до 4 раз)
+    if [ $k -ge 4 ] || [ "$mb" -ge 400 ] || ! awk -v t="$t" -v s="$XFER_SEC" 'BEGIN { exit !(t < s * 0.6) }'; then break; fi
+    mb=$(awk -v m="$mb" -v t="$t" -v s="$XFER_SEC" 'BEGIN { if (t < 0.3) t = 0.3; m = m * s / t * 1.1; if (m > 400) m = 400; printf "%d", m }')
+  done
+  res_put "$tag" S "$mbps"; res_put "$tag" SMB "$mb"
+  printf '  %s %8s Мбит/с   (%s МБ, %s с)\n' "$(padc "$5" 34)" "$mbps" "$(awk -v b="$(echo "$r" | awk '{print $2}')" 'BEGIN { printf "%.0f", b / 1048576 }')" "$t"
 }
 
 # масштабирование по числу потоков: 1/2/4/8 (вперёд) или 1/4 (назад); потолок одного потока и число потоков, после которого рост прекращается
 seg_scale() {
   local tag=$1 runner=$2 ip=$3 port=$4 title=$5; shift 5
-  local n r v best=0 bestn=1 line="" prev="" first=""
+  local n r v best=0 bestn=1 line="" first="" mb t k
+  mb=$(res_get "$tag" SMB); [[ "$mb" =~ ^[0-9]+$ ]] || mb=24
+  [ "$mb" -gt 64 ] && mb=64   # на каждый поток; суммарный объём растёт вместе с числом потоков
   for n in "$@"; do
-    r=$(rx "$runner" R_SEGN "$ip" "$port" 16 "$n" 2>&1 | tail -n 1)
+    r=$(rx "$runner" R_SEGN "$ip" "$port" "$mb" "$n" 2>&1 | tail -n 1)
     if ! [[ "$r" =~ ^[0-9.]+\ [0-9]+\ [0-9.]+$ ]]; then echo "  $title: не удалось (${r:-нет ответа})"; return 1; fi
     v=${r%% *}; res_put "$tag" "SC$n" "$v"
     [ -z "$first" ] && first=$v
@@ -1082,6 +1211,7 @@ f_client_deep() {
   if [ -n "$expected" ] && [ "$ip4" = "$expected" ]; then echo "Путь IPv4 совпадает с публичным адресом BACKEND ($expected)."; echo "#KV route_backend_match=1"
   elif [ -n "$expected" ]; then echo "Путь IPv4 не совпадает с адресом BACKEND ($expected); маршрут через цепочку не подтверждён."; echo "#KV route_backend_match=0"; fi
   ip6=$(curl -6 -sS -m 8 https://api64.ipify.org 2>/dev/null | tr -d '[:space:]')
+  case "$ip6" in *:*) : ;; *) ip6="" ;; esac   # api64 при отсутствии IPv6 отдаёт IPv4: это не IPv6-адрес
   echo "IPv6 выхода: ${ip6:-IPv6-маршрут не обнаружен}"
   if [ -n "$ip6" ] && [ -n "$expected" ] && [ "$ip4" = "$expected" ]; then echo "ВНИМАНИЕ: IPv4 совпал с BACKEND, но IPv6 доступен отдельно; проверьте маршрут IPv6 внутри туннеля."; fi
   echo "— DNS"
@@ -1101,7 +1231,7 @@ f_client_deep() {
   echo "— TLS и протоколы"
   if [ -n "$domain" ] && have openssl; then
     for v in tls1_2 tls1_3; do
-      tlsout=$(openssl s_client -connect "$relay:443" -servername "$domain" -"$v" -alpn 'h2,http/1.1' </dev/null 2>&1)
+      tlsout=$(openssl s_client -connect "$relay:443" -servername "$domain" -"$v" -alpn 'h2,http/1.1' </dev/null 2>&1 | tr -d '\000')
       if printf '%s' "$tlsout" | grep -Eq 'Cipher is|Cipher[[:space:]]*:'; then echo "$v: handshake OK"; printf '%s\n' "$tlsout" | grep -Ei 'Protocol|Cipher|ALPN protocol|ALPN negotiated|Verify return code|verify error|notAfter' | head -n 8
       else echo "$v: handshake failed or unsupported"; printf '%s\n' "$tlsout" | grep -Ei 'error|alert|unsupported|refused|timed out' | head -n 4; fi
     done
@@ -1124,16 +1254,202 @@ f_client_deep() {
     echo "upload bytes=$bytes: ${r:-нет ответа}"
     if [ "$bytes" = 16384 ] || [ "$bytes" = 32768 ]; then r=$(head -c "$bytes" /dev/zero 2>/dev/null | curl -4 -sS -o /dev/null -m 25 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} %{size_upload} %{time_total} %{speed_upload}' https://speed.cloudflare.com/__up 2>&1); echo "upload repeat bytes=$bytes: ${r:-нет ответа}"; fi
   done
+  echo "— повтор крупных передач: 3×1 МБ вниз и 3×1 МБ вверх, ошибки считаются (одиночный сбой TLS отличить от закономерного можно только повтором)"
+  local rep_ok rep_bad rep_msg
+  for dirn in down up; do
+    rep_ok=0; rep_bad=0; rep_msg=""
+    for n in 1 2 3; do
+      if [ "$dirn" = down ]; then r=$(curl -4 -sS -o /dev/null -m 25 -w '%{http_code}' "https://speed.cloudflare.com/__down?bytes=1048576" 2>&1)
+      else r=$(head -c 1048576 /dev/zero 2>/dev/null | curl -4 -sS -o /dev/null -m 25 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code}' https://speed.cloudflare.com/__up 2>&1); fi
+      if [ "${r: -3}" = 200 ] && ! printf '%s' "$r" | grep -q 'curl:'; then rep_ok=$((rep_ok + 1)); else rep_bad=$((rep_bad + 1)); rep_msg="$rep_msg $(printf '%s' "$r" | tr '\n' ' ' | cut -c1-90)"; fi
+      sleep 1
+    done
+    echo "повтор 1 МБ ${dirn}: успешно $rep_ok из 3${rep_msg:+; ошибки:$rep_msg}"
+    echo "#KV rep_${dirn}_bad=$rep_bad"
+  done
   echo "— длительные передачи: $long_mb МБ, три независимых соединения"
   for n in 1 2 3; do r=$(curl -4 -sS -o /dev/null -m 75 -w '%{http_code} %{size_download} %{time_total} %{speed_download}' "https://speed.cloudflare.com/__down?bytes=$((long_mb * 1048576))" 2>&1); echo "long download $n/3: ${r:-нет ответа}"; done
   r=$(head -c 8388608 /dev/zero 2>/dev/null | curl -4 -sS -o /dev/null -m 75 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} sent=%{size_upload} time=%{time_total} speed=%{speed_upload}' https://speed.cloudflare.com/__up 2>&1)
   echo "upload 8 MB: ${r:-нет ответа}"
-  echo "— параллельная загрузка ($streams поток(а/ов), по 16 МБ)"
+  echo "— параллельное скачивание ($streams поток(а/ов), по 16 МБ)"
   tmpd=$(mktemp -d "${TMPDIR:-/tmp}/rbdeep.XXXXXX" 2>/dev/null || mktemp -d); n=1; pids=""
-  while [ "$n" -le "$streams" ]; do ( curl -4 -sS -o /dev/null -m 45 -w '%{speed_download}\n' "https://speed.cloudflare.com/__down?bytes=16777216" >"$tmpd/$n" 2>/dev/null ) & pids="$pids $!"; n=$((n + 1)); done
+  while [ "$n" -le "$streams" ]; do ( curl -4 -sS -o /dev/null -m 45 -w '%{http_code} %{speed_download}\n' "https://speed.cloudflare.com/__down?bytes=16777216" >"$tmpd/$n" 2>/dev/null ) & pids="$pids $!"; n=$((n + 1)); done
   wait $pids
-  awk '{s += $1; n++} END { if (n) printf "Суммарная скорость: %.1f Мбит/с по %d потокам\n", s * 8 / 1000000, n; else print "Параллельная загрузка: нет результатов" }' "$tmpd"/* 2>/dev/null
+  awk '{ n++; if ($1 == 200) { s += $2; ok++ } else { bad = bad " " $1 } } END { if (!n) print "Параллельное скачивание: нет результатов"; else if (ok == n) printf "Суммарная скорость: %.1f Мбит/с по %d потокам\n", s * 8 / 1000000, n; else printf "Параллельное скачивание: успешно %d из %d потоков (коды HTTP:%s), суммарно %.1f Мбит/с; сервис мог ограничить частые запросы\n", ok + 0, n, bad, s * 8 / 1000000 }' "$tmpd"/* 2>/dev/null
   rm -rf "$tmpd"
+}
+
+# Проверка поведения relay на «чужие» запросы: что увидит сканер или случайный посетитель. Всё, кроме секретного пути, должно выглядеть как обычный сайт.
+f_probe() {
+  local relay=$1 domain=$2 bad=0 r code lab hd srv hsts alt cn ipc c80 u
+  if [ -z "$domain" ]; then echo "домен не указан: пробы сайта пропущены"; echo "#KV pr_skipped=1"; return 0; fi
+  u="https://$domain"
+  probe() { # метка, остальные аргументы curl
+    lab=$1; shift
+    r=$(curl -4 -sS -m 12 -o /dev/null -w '%{http_code} %{size_download} %{http_version} %{time_total}' "$@" 2>&1 | tr -d '\000' | tr '\n' ' ')
+    code=${r%% *}
+    case "$code" in 000 | 5[0-9][0-9] | "") bad=$((bad + 1)); echo "$lab: ОТКЛОНЕНИЕ: ${r:-нет ответа}" ;; *) echo "$lab: HTTP $code, ${r#* }" ;; esac
+  }
+  echo "— запросы, которые отправляют сканеры и случайные посетители (ожидается ответ обычного сайта: 200, 301, 403 или 404, без обрывов и ошибок 5xx)"
+  probe "GET /" --resolve "$domain:443:$relay" "$u/"
+  probe "GET /robots.txt" --resolve "$domain:443:$relay" "$u/robots.txt"
+  probe "GET /favicon.ico" --resolve "$domain:443:$relay" "$u/favicon.ico"
+  probe "GET несуществующий путь" --resolve "$domain:443:$relay" "$u/rb-probe-$RANDOM$RANDOM"
+  probe "GET /admin" --resolve "$domain:443:$relay" "$u/admin"
+  probe "GET /.env" --resolve "$domain:443:$relay" "$u/.env"
+  probe "GET /wp-login.php" --resolve "$domain:443:$relay" "$u/wp-login.php"
+  probe "POST /" --resolve "$domain:443:$relay" -X POST -d 'x=1' "$u/"
+  probe "OPTIONS /" --resolve "$domain:443:$relay" -X OPTIONS "$u/"
+  probe "HEAD /" --resolve "$domain:443:$relay" -I "$u/"
+  probe "HTTP/1.0 GET /" --resolve "$domain:443:$relay" --http1.0 "$u/"
+  probe "GET / по IP без SNI" -k "https://$relay/"
+  ipc=$(curl -4 -sS -m 10 -k -o /dev/null -w '%{http_code}' "https://$relay/" 2>/dev/null)
+  probe "GET / с чужим SNI" -k --resolve "other.example.com:443:$relay" "https://other.example.com/"
+  hd=$(curl -4 -sSI -m 12 --resolve "$domain:443:$relay" "$u/" 2>/dev/null | tr -d '\r\000')
+  srv=$(printf '%s\n' "$hd" | sed -n 's/^[Ss]erver: *//p' | head -n1)
+  hsts=$(printf '%s\n' "$hd" | grep -ic '^strict-transport-security')
+  alt=$(printf '%s\n' "$hd" | grep -ic '^alt-svc')
+  echo "заголовок Server: ${srv:-нет}; HSTS: $([ "${hsts:-0}" -gt 0 ] && echo есть || echo нет); Alt-Svc (HTTP/3): $([ "${alt:-0}" -gt 0 ] && echo есть || echo нет)"
+  if have openssl; then
+    cn=$(openssl s_client -connect "$relay:443" </dev/null 2>/dev/null | openssl x509 -noout -subject 2>/dev/null | sed 's/^subject= *//' | head -n1)
+    echo "сертификат без SNI (так видит сервер сканер по IP): ${cn:-соединение без сертификата}"
+    echo "#KV pr_nosni_cn=${cn}"
+  fi
+  c80=$(curl -4 -sS -m 8 -o /dev/null -w '%{http_code} %{redirect_url}' "http://$relay/" 2>/dev/null)
+  echo "порт 80: ${c80:-не отвечает}"
+  echo "#KV pr_bad=$bad"
+  echo "#KV pr_server=${srv}"
+  echo "#KV pr_hsts=${hsts:-0}"
+  echo "#KV pr_altsvc=${alt:-0}"
+  echo "#KV pr_ip_code=${ipc}"
+  echo "#KV pr_80=${c80%% *}"
+}
+
+# Настоящий клиентский путь: клиентский Xray по ссылке vless:// проходит XHTTP/TLS на relay → backend → интернет. Ссылка нигде не выводится и не сохраняется.
+f_client_chain() {
+  local backend=$1 streams=$2 xray tmp pid="" port=21485 asset ip lat code i rnd order pth u d sN uN
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/rbchain.XXXXXX" 2>/dev/null || mktemp -d)
+  cc_done() { [ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$tmp"; }
+  have python3 && python3 -c 'import json, urllib.parse' 2>/dev/null || { echo "нужен python3: тест настоящего пути пропущен"; echo "#KV cc_skipped=1"; cc_done; return 0; }
+  xray=$(command -v xray 2>/dev/null)
+  if [ -z "$xray" ]; then
+    case "$(uname -s)-$(uname -m)" in
+      Darwin-arm64) asset=Xray-macos-arm64-v8a.zip ;; Darwin-x86_64) asset=Xray-macos-64.zip ;;
+      Linux-x86_64) asset=Xray-linux-64.zip ;; Linux-aarch64 | Linux-arm64) asset=Xray-linux-arm64-v8a.zip ;;
+      MINGW* | MSYS* | CYGWIN*) asset=Xray-windows-64.zip ;; *) asset="" ;;
+    esac
+    if [ -z "$asset" ] || ! have unzip; then echo "нет готового Xray для этой системы или нет unzip: установите xray в PATH и повторите"; echo "#KV cc_skipped=1"; cc_done; return 0; fi
+    echo "скачивание клиентского Xray ($asset) с github.com/XTLS/Xray-core во временную папку"
+    if ! curl -fsSL -m 180 -o "$tmp/x.zip" "https://github.com/XTLS/Xray-core/releases/latest/download/$asset" 2>/dev/null || ! unzip -o -q "$tmp/x.zip" -d "$tmp/xr" 2>/dev/null; then echo "не удалось скачать или распаковать Xray"; echo "#KV cc_skipped=1"; cc_done; return 0; fi
+    xray=$(ls "$tmp/xr/xray" "$tmp/xr/xray.exe" 2>/dev/null | head -n1); chmod +x "$xray" 2>/dev/null
+  fi
+  "$xray" version >/dev/null 2>&1 || { echo "Xray не запускается"; echo "#KV cc_skipped=1"; cc_done; return 0; }
+  echo "клиентский Xray: $("$xray" version 2>/dev/null | head -n1)"
+  python3 - "$CLIENT_LINK" "$port" "$tmp/c.json" <<'PY' || { echo "ссылка не разобрана (поддерживаются vless:// с xhttp, tcp, ws, grpc; tls или reality)"; echo "#KV cc_skipped=1"; cc_done; return 0; }
+import json, sys, urllib.parse as u
+link, port, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+x = u.urlparse(link)
+q = {k: v[0] for k, v in u.parse_qs(x.query).items()}
+uid = u.unquote(x.username or ""); host = x.hostname; prt = x.port or 443
+net = q.get("type", "tcp"); sec = q.get("security", "none")
+st = {"network": net, "security": sec}
+if sec == "tls":
+    st["tlsSettings"] = {"serverName": q.get("sni") or q.get("host") or host, "fingerprint": q.get("fp", "chrome"), "alpn": (q.get("alpn") or "h2").split(",")}
+elif sec == "reality":
+    st["realitySettings"] = {"serverName": q.get("sni", ""), "fingerprint": q.get("fp", "chrome"), "publicKey": q.get("pbk", ""), "shortId": q.get("sid", ""), "spiderX": q.get("spx", "")}
+if net == "xhttp":
+    xs = {"path": q.get("path", "/"), "mode": q.get("mode", "auto")}
+    if q.get("host"): xs["host"] = q["host"]
+    if q.get("extra"): xs["extra"] = json.loads(q["extra"])
+    st["xhttpSettings"] = xs
+elif net == "ws":
+    st["wsSettings"] = {"path": q.get("path", "/"), "headers": {"Host": q.get("host", "")}}
+elif net == "grpc":
+    st["grpcSettings"] = {"serviceName": q.get("serviceName", "")}
+vs = {"address": host, "port": prt, "id": uid, "encryption": q.get("encryption", "none")}
+if q.get("flow"): vs["flow"] = q["flow"]
+cfg = {"log": {"loglevel": "warning"},
+       "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": {"udp": False}}],
+       "outbounds": [{"protocol": "vless", "settings": vs, "streamSettings": st}]}
+json.dump(cfg, open(out, "w"))
+PY
+  "$xray" run -c "$tmp/c.json" >"$tmp/x.log" 2>&1 </dev/null &
+  pid=$!
+  sleep 3
+  ip=$(curl -4 -s --max-time 25 -x "socks5h://127.0.0.1:$port" https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
+  echo "выходной IP клиентского пути: ${ip:-нет ответа} (ожидается IP BACKEND: ${backend:-?})"
+  if [ -z "$ip" ]; then echo "клиентский Xray не получил ответа; журнал (UUID скрыт):"; sed 's/[0-9a-f]\{8\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{12\}/<uuid>/g' "$tmp/x.log" | tail -n 6; echo "#KV cc_exit_ip="; cc_done; return 0; fi
+  for i in 1 2 3 4 5 6; do curl -s -o /dev/null -m 15 -x "socks5h://127.0.0.1:$port" -w '%{http_code} ttfb=%{time_starttransfer}\n' https://www.google.com/generate_204; sleep 0.3; done >"$tmp/lat"
+  lat=$(awk '{ sub(/ttfb=/, "", $2); s += $2; n++ } END { if (n) printf "%.0f", s / n * 1000; else print 0 }' "$tmp/lat")
+  code=$(tail -n 1 "$tmp/lat" | awk '{ print $1 }')
+  echo "задержка до первого байта по настоящему пути: ${lat} мс (среднее из 6)"
+  mbq() { awk -v b="$1" 'BEGIN { printf "%.1f", b * 8 / 1000000 }'; }
+  cdown() { local r; r=$(curl -s -o /dev/null -m 25 -x "socks5h://127.0.0.1:$port" -w '%{speed_download} %{http_code}' 'https://speed.cloudflare.com/__down?bytes=90000000' 2>/dev/null); [ "${r##* }" = 200 ] && echo "${r%% *}"; }
+  cup() { head -c 20971520 /dev/zero 2>/dev/null | curl -s -o /dev/null -m 45 -x "socks5h://127.0.0.1:$port" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{speed_upload} %{http_code}' 'https://speed.cloudflare.com/__up' 2>/dev/null | awk '$2 == 200 { print $1 }'; }
+  cmed() { sort -n | awk '{ a[NR] = $1 } END { if (NR == 0) print ""; else if (NR % 2) print a[(NR + 1) / 2]; else printf "%.0f\n", (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
+  clist() { awk '{ printf "%s%.1f", (NR > 1 ? " / " : ""), $1 * 8 / 1000000 }' "$1"; }
+  echo "— прогрев (не учитывается), затем три замера скорости"
+  cup >/dev/null; cdown >/dev/null
+  : >"$tmp/up"; : >"$tmp/dn"
+  for rnd in 1 2 3; do u=$(cup); d=$(cdown); [ -n "$u" ] && echo "$u" >>"$tmp/up"; [ -n "$d" ] && echo "$d" >>"$tmp/dn"; done
+  u=$(cmed <"$tmp/up"); d=$(cmed <"$tmp/dn")
+  echo "по настоящему пути: скачивание, 1 поток: $([ -n "$d" ] && echo "$(mbq "$d") Мбит/с (медиана; замеры $(clist "$tmp/dn"))" || echo недоступно)"
+  echo "по настоящему пути: загрузка, 1 поток: $([ -n "$u" ] && echo "$(mbq "$u") Мбит/с (медиана; замеры $(clist "$tmp/up"))" || echo недоступно)"
+  i=1; local pids=""
+  while [ "$i" -le "$streams" ]; do ( curl -s -o /dev/null -m 25 -x "socks5h://127.0.0.1:$port" -w '%{http_code} %{speed_download}\n' 'https://speed.cloudflare.com/__down?bytes=50000000' >"$tmp/dN.$i" 2>/dev/null ) & pids="$pids $!"; i=$((i + 1)); done; wait $pids
+  sN=$(cat "$tmp"/dN.* 2>/dev/null | awk '$1 == 200 { s += $2 } END { if (s > 0) print s }')
+  i=1; pids=""
+  while [ "$i" -le "$streams" ]; do ( head -c 12582912 /dev/zero 2>/dev/null | curl -s -o /dev/null -m 45 -x "socks5h://127.0.0.1:$port" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} %{speed_upload}\n' 'https://speed.cloudflare.com/__up' >"$tmp/uN.$i" 2>/dev/null ) & pids="$pids $!"; i=$((i + 1)); done; wait $pids
+  uN=$(cat "$tmp"/uN.* 2>/dev/null | awk '$1 == 200 { s += $2 } END { if (s > 0) print s }')
+  echo "по настоящему пути: скачивание, $streams потока(ов): $([ -n "$sN" ] && echo "$(mbq "$sN") Мбит/с суммарно" || echo недоступно)"
+  echo "по настоящему пути: загрузка, $streams потока(ов): $([ -n "$uN" ] && echo "$(mbq "$uN") Мбит/с суммарно" || echo недоступно)"
+  echo "#KV cc_exit_ip=${ip}"; echo "#KV cc_lat=${lat}"; echo "#KV cc_code=${code}"
+  [ -n "$d" ] && echo "#KV cc_down1=$(mbq "$d")"
+  [ -n "$u" ] && echo "#KV cc_up1=$(mbq "$u")"
+  [ -n "$sN" ] && echo "#KV cc_downN=$(mbq "$sN")"
+  [ -n "$uN" ] && echo "#KV cc_upN=$(mbq "$uN")"
+  cc_done
+}
+
+# Прямые пробы клиента к BACKEND: ICMP, TCP на несколько портов (открыт, отказ RST или тишина), трасса TCP. Результат сопоставляется с захватом на BACKEND.
+f_backend_direct() {
+  local ip=$1 ports=$2 p n t rc open="" refused="" tmo="" ic loss
+  echo "— ICMP: 5 эхо-запросов с клиента на $ip"
+  ic=$(eval "$(ping_cmd 5 "$ip")" 2>&1 | tr -d '\000')
+  loss=$(printf '%s\n' "$ic" | grep -oE '[0-9.]+% packet loss|[0-9.]+% loss' | head -n1 | sed 's/%.*//')
+  echo "потери ICMP: ${loss:-н/д}%"
+  echo "#KV bk_icmp_loss=${loss:-}"
+  echo "— TCP: по 2 попытки на каждый порт (открыт, отказ RST означает «хост достижим, порт закрыт», тишина — пакет потерян или отброшен)"
+  for p in $ports; do
+    for n in 1 2; do
+      t=$(curl -s -o /dev/null --connect-timeout 3 -m 4 -w '%{time_connect}' "telnet://$ip:$p" 2>/dev/null </dev/null); rc=$?
+      if [ "$rc" -eq 0 ] && awk -v v="${t:-0}" 'BEGIN { exit !(v > 0) }'; then echo "порт $p, попытка $n: открыт ($(awk -v v="$t" 'BEGIN { printf "%.0f", v * 1000 }') мс)"; case " $open " in *" $p "*) : ;; *) open="$open $p" ;; esac
+      elif [ "$rc" -eq 7 ]; then echo "порт $p, попытка $n: отказ в соединении (RST): хост ответил, порт закрыт"; case " $refused " in *" $p "*) : ;; *) refused="$refused $p" ;; esac
+      elif [ "$rc" -eq 28 ] || [ "$rc" -eq 0 ]; then echo "порт $p, попытка $n: тишина за 3 с (SYN без ответа)"; case " $tmo " in *" $p "*) : ;; *) tmo="$tmo $p" ;; esac
+      else echo "порт $p, попытка $n: ошибка curl $rc"; fi
+    done
+  done
+  echo "#KV bk_open=${open# }"; echo "#KV bk_refused=${refused# }"; echo "#KV bk_timeout=${tmo# }"
+  if have mtr && [ "$(id -u)" = 0 ]; then
+    p=${ports%% *}
+    echo "— трасса TCP на порт $p (где обрывается именно TCP; сравните с маршрутом ICMP)"
+    mtr -rwn -T -P "$p" -c 12 "$ip" 2>&1 | tr -d '\000' >"${TMPD:-/tmp}/bk_tcpmtr.out"
+    tail -n 12 "${TMPD:-/tmp}/bk_tcpmtr.out"
+  fi
+}
+
+# запрос ссылки клиента (скрытый ввод); переменная RB_VLESS_LINK тоже подходит
+ask_link() {
+  CLIENT_LINK="${RB_VLESS_LINK:-}"
+  if [ -z "$CLIENT_LINK" ]; then
+    printf '  %sСсылка клиента vless://%s %s(Enter — пропустить; даёт замер настоящего пути клиент → relay → backend; ввод скрыт)%s: ' "$B" "$R" "$D" "$R"
+    local old; old=$(stty -g </dev/tty 2>/dev/null); [ -n "$old" ] && stty -echo </dev/tty 2>/dev/null
+    IFS= read -r CLIENT_LINK </dev/tty || CLIENT_LINK=""
+    [ -n "$old" ] && stty "$old" </dev/tty 2>/dev/null
+    echo
+  fi
+  CLIENT_LINK="${CLIENT_LINK//$'\r'/}"
+  case "$CLIENT_LINK" in vless://* | "") : ;; *) echo "  ${BYLW}▲${R} ссылка должна начинаться с vless://: пропущено"; CLIENT_LINK="" ;; esac
 }
 
 # ───────────────────────── приветствие и ввод ─────────────────────────
@@ -1219,6 +1535,8 @@ else
 fi
 have ping || { echo "ping не найден: продолжать нельзя"; exit 1; }
 have ssh || { [ $HAVE_KEY -eq 1 ] && warnm "ssh не найден: проверка серверов изнутри невозможна" && HAVE_KEY=0; }
+
+ask_link
 
 # ───────────────────────── 1. параметры и доступ ─────────────────────────
 report_start
@@ -1464,11 +1782,41 @@ else
 fi
 
 # ───────────────────────── 3A. end-to-end и сетевые ограничения ─────────────────────────
+if [ -n "$BACKEND_IP" ]; then
+  section "Клиент → BACKEND напрямую: бан, «полубан» или firewall?"
+  note "Если с клиента не получается подключиться к BACKEND, а с relay получается, надо понять, кто блокирует: firewall самого BACKEND (порты открыты только для relay), провайдер клиента на пути туда или на обратном пути. Для этого на BACKEND на время проб включается захват пакетов от вашего адреса."
+  SYN_CAP=0
+  if [ ${BACKEND_OK:-0} -eq 1 ] && [[ "$PUB_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    par_start synw "rx bs R_SYNWATCH \"$PUB_IP\" 45"
+    SYN_CAP=1; sleep 3
+  fi
+  run "Пробы клиента → BACKEND: ICMP, TCP на порты ${BACKEND_PORT}, 443, 80, 22, 8443 и трасса TCP" "f_backend_direct \"$BACKEND_IP\" \"$BACKEND_PORT 443 80 22 8443\"" "ping и curl telnet:// к $BACKEND_IP, mtr -T" '^(—|потери ICMP|порт |#)'
+  cp "$RT_OUT" "$TMPD/bk_direct.out" 2>/dev/null
+  if [ $SYN_CAP -eq 1 ]; then
+    par_wait "захват пакетов на BACKEND (идёт до 45 с)"
+    par_show synw "Захват пакетов на BACKEND от ${PUB_IP}" "python3 AF_PACKET на BACKEND: SYN, ICMP и ответы" '^(за |ответов|захват|на сервере)'
+  else
+    note "Захват пакетов на BACKEND не запускался: нет SSH-доступа к BACKEND или не определён публичный IPv4 клиента. Причину блокировки по одним клиентским пробам определить нельзя."
+  fi
+fi
+
+section "Клиент → RELAY: как relay отвечает на чужие запросы"
+note "Всё, кроме секретного пути, должно выглядеть как обычный сайт: сканер или случайный посетитель не должен увидеть обрывов, ошибок 5xx или странных ответов."
+run "Пробы сайта relay (сканеры, чужой SNI, запрос по IP, порт 80)" "f_probe \"$RELAY_IP\" \"$DOMAIN\"" "curl / openssl к $RELAY_IP:443 и :80" '.'
+cp "$RT_OUT" "$TMPD/probe.out" 2>/dev/null
+
 section "Сквозной клиентский тест: DNS, IPv4/IPv6, TLS, HTTP/2/3, длинные потоки"
 note "Проверяется текущий системный маршрут. При активном туннеле это путь клиента через всю цепочку; внешний IPv4 сопоставляется с адресом BACKEND."
 note "Размеры 8/16/32/64 КБ и выше проверяются в обоих направлениях на независимых соединениях; затем идут три длительные передачи и параллельная нагрузка."
 run "Клиент → интернет: подробная проверка текущего маршрута и поведения передачи" "f_client_deep \"$BACKEND_IP\" \"$RELAY_IP\" \"$DOMAIN\" \"$ADAPT_LONG_MB\" \"$ADAPT_STREAMS\"" "curl / DNS / TLS / HTTP1.1 / HTTP2 / HTTP3 / repeated transfer-size probes / long downloads and upload" "(IPv4|IPv6|DNS|TLS|HTTP|QUIC|ECH|JA3|download|upload|long|Суммарная|repeat|порог|маршрут)"
 cp "$RT_OUT" "$TMPD/client.deep.out" 2>/dev/null
+
+if [ -n "${CLIENT_LINK:-}" ]; then
+  section "Клиент → цепочка: настоящий клиентский путь (XHTTP по ссылке клиента)"
+  note "Клиентский Xray с вашей ссылкой проходит весь путь клиент → RELAY:443 → BACKEND → интернет: так ходит реальный трафик (в отличие от SSH-замеров и прямого пути к Cloudflare выше)."
+  run "Клиентский Xray: настоящий путь, задержка и скорость (медианы)" "f_client_chain \"$BACKEND_IP\" \"$ADAPT_STREAMS\"" "xray (клиент) → vless://… (ссылка скрыта) → speed.cloudflare.com" '^(клиентский|скачивание|выходной|задержка|по настоящему|нужен|ссылка|не удалось|нет готового|Xray)'
+  cp "$RT_OUT" "$TMPD/cc.out" 2>/dev/null
+fi
 
 # ───────────────────────── 4–6. серверы изнутри ─────────────────────────
 if [ $RELAY_OK -eq 1 ] || [ $BACKEND_OK -eq 1 ]; then
@@ -1477,8 +1825,8 @@ if [ $RELAY_OK -eq 1 ] || [ $BACKEND_OK -eq 1 ]; then
   [ $RELAY_OK -eq 1 ] && par_start surv_relay "rx rs R_SURVEY relay"
   [ $BACKEND_OK -eq 1 ] && par_start surv_backend "rx bs R_SURVEY backend"
   par_wait "Сбор сведений с серверов"
-  [ $RELAY_OK -eq 1 ] && par_show surv_relay "RELAY ($RELAY_IP): ресурсы, сеть, службы" "ssh root@relay (скрипт сбора сведений)" '^(ОС|ядро|аптайм|нагрузка|CPU|память|Mem|Swap|swap|кольцо|qdisc|net\.ipv4\.tcp_congestion|net\.core\.default_qdisc|TCP|Xray|3x-ui|nginx|chain|туннель|мост|сертификат|▲)'
-  [ $BACKEND_OK -eq 1 ] && par_show surv_backend "BACKEND ($BACKEND_IP): ресурсы, сеть, службы" "ssh root@backend (скрипт сбора сведений)" '^(ОС|ядро|аптайм|нагрузка|CPU|память|Mem|Swap|swap|кольцо|qdisc|net\.ipv4\.tcp_congestion|net\.core\.default_qdisc|TCP|Xray|chain|туннель|мост|▲)'
+  [ $RELAY_OK -eq 1 ] && par_show surv_relay "RELAY ($RELAY_IP): ресурсы, сеть, службы" "ssh root@relay (скрипт сбора сведений)" '^(ОС|ядро|аптайм|нагрузка|CPU|память|Mem|Swap|swap|кольцо|оффлоады|qdisc|net\.ipv4\.tcp_congestion|net\.core\.default_qdisc|TCP|Xray|3x-ui|nginx|chain|туннель|мост|сертификат|▲)'
+  [ $BACKEND_OK -eq 1 ] && par_show surv_backend "BACKEND ($BACKEND_IP): ресурсы, сеть, службы" "ssh root@backend (скрипт сбора сведений)" '^(ОС|ядро|аптайм|нагрузка|CPU|память|Mem|Swap|swap|кольцо|оффлоады|qdisc|net\.ipv4\.tcp_congestion|net\.core\.default_qdisc|TCP|Xray|chain|туннель|мост|▲)'
 
   section "Серверы: сеть изнутри цепочки (ICMP и маршруты с самих серверов)"
   note "Показывает путь relay ↔ backend в обе стороны, возвратный путь до клиента и выход серверов в интернет."
@@ -1527,14 +1875,17 @@ if [ $SPEED -eq 1 ] && [ $RELAY_OK -eq 1 ]; then
   note "Скорость здесь измеряется по SSH-порту RELAY (${RELAY_PORT}); отдельный тест выше проверяет установление TCP/TLS-соединений к RELAY:443. Это не замер пропускной способности HTTPS/443: для него нужен совместимый тестовый endpoint на стороне RELAY. Порты не открываются. Размер подбирается так, чтобы каждый SSH-замер длился около ${XFER_SEC} с."
   run "client ↔ RELAY: скачивание и загрузка, 1 и до ${ADAPT_STREAMS} потоков, пинг под нагрузкой" "speed_path relay rs $RELAY_IP $ADAPT_STREAMS" "ssh root@relay: head -c N /dev/zero | cat; dd | ssh … wc -c" '.'
   if [ $BACKEND_OK -eq 1 ]; then
-    run "client ↔ BACKEND через RELAY: весь физический путь цепочки (1 поток)" "speed_path via bs_via '' 0" "ssh -o ProxyCommand=… root@backend" '.'
+    run "client ↔ BACKEND через RELAY: весь физический путь цепочки (1 поток)" "echo '— замер 1'; speed_path via bs_via '' 0; echo '— замер 2 (повтор: проверка стабильности)'; speed_path via2 bs_via '' 0" "ssh -o ProxyCommand=… root@backend (два замера)" '.'
     [ "$BK_MODE" = direct ] && run "client ↔ BACKEND напрямую, мимо relay (1 поток)" "speed_path direct bs_direct '' 0" "ssh root@backend" '.'
     if [ $AGENT_OK -eq 1 ]; then
       run "RELAY ↔ BACKEND: канал между серверами в обе стороны" "
+        rx rs R_WATCH_START >/dev/null 2>&1
         seg_test r2b rsA $BACKEND_IP $BACKEND_PORT 'relay → backend (загрузка)'
         seg_test b2r bsA $RELAY_IP $RELAY_PORT 'backend → relay (скачивание)'
-        seg_scale r2b rsA $BACKEND_IP $BACKEND_PORT 'relay → backend: потоки' ${SCALE_ARGS_STR}
-        seg_scale b2r bsA $RELAY_IP $RELAY_PORT 'backend → relay: потоки' ${SCALE_ARGS_STR}" "ssh -A relay: dd | ssh backend wc -c; ssh -A backend: dd | ssh relay wc -c (1/2/4/8 параллельных потоков)" '.'
+        seg_scale r2b rsA $BACKEND_IP $BACKEND_PORT 'relay → backend: потоки' 1 2 4 8
+        seg_scale b2r bsA $RELAY_IP $RELAY_PORT 'backend → relay: потоки' 1 2 4
+        rx rs R_WATCH_STOP RELAY >\"$TMPD/watch.scale\" 2>&1
+        grep -E 'пик за' \"$TMPD/watch.scale\" | sed 's/^/  CPU relay во время этих замеров: /'" "ssh -A relay: dd | ssh backend wc -c; ssh -A backend: dd | ssh relay wc -c (1/2/4/8 параллельных потоков; сервер ↔ сервер, не зависит от профиля клиента)" '.'
     fi
   fi
 fi
@@ -1569,7 +1920,7 @@ emit ""
 emit "${B}  Клиент: изменение счётчиков${R}"
 emit "    интерфейс $DEV:  rx_errors=$D_RXE  rx_dropped=$D_RXD  rx_fifo=$D_FIFO  tx_errors=$D_TXE  tx_dropped=$D_TXD"
 emit "    IP: InDiscards=$D_DISC   UDP: InErrors=$D_UDPE  RcvbufErrors=$D_UDPB"
-c=$GRN; fgt "$RETR_PCT" 4 && c=$BRED || { fgt "$RETR_PCT" 1.5 && c=$BYLW; }
+c=$GRN; fgt "$RETR_PCT" 5 && c=$BRED || { fgt "$RETR_PCT" 2 && c=$BYLW; }
 emit "    TCP: отправлено сегментов=$D_OUT  из них повторных=$D_RETR (${c}${RETR_PCT}%${R})"
 note "(TCP-счётчики включают весь трафик клиента за время теста, в том числе наши замеры скорости)"
 
@@ -1612,6 +1963,11 @@ analyze() {
   if num_ok "$gl" && ! fgt "$gl" 99; then
     if [ "$(loss_sev "$gl")" -gt 0 ]; then fnd "$(loss_sev "$gl")" client "Потери ${gl}% уже до вашего шлюза (${GW}): проблема в локальной сети клиента (Wi-Fi, роутер, кабель) или на первом участке у провайдера. Результаты остальных участков недостоверны."; fi
   fi
+  local gj gmx
+  gj=$(pval client\>gateway MDEV); gmx=$(pval client\>gateway MAX)
+  if num_ok "$gj" && fgt "$gj" 10; then
+    fnd 1 client "Нестабильна локальная сеть: уже до шлюза ${GW} джиттер ${gj} мс (максимальный RTT ${gmx} мс). Источник — Wi-Fi, роутер или фоновая работа компьютера (поиск сетей, синхронизации). Пинги и скорость до серверов измеряются с этой погрешностью; для чистого замера подключитесь кабелем."
+  fi
   local refbad=0 refn=0 reflist=""
   for k in yandex vk cloudflare; do
     l=$(pval "client>$k" LOSS)
@@ -1636,8 +1992,8 @@ analyze() {
   fi
   if [ "$((D_RXE + D_RXD + D_FIFO + D_TXE + D_TXD))" -gt 0 ]; then fnd 1 client "Счётчики интерфейса $DEV выросли (rx_errors=$D_RXE rx_dropped=$D_RXD tx_errors=$D_TXE tx_dropped=$D_TXD): потери на самом клиенте (драйвер, Wi-Fi, виртуальная карта)."
   else fnd 0 client "Счётчики интерфейса $DEV не росли: клиент сам пакеты не теряет."; fi
-  if fgt "$RETR_PCT" 4; then fnd 2 client "Повторных TCP-сегментов у клиента ${RETR_PCT}%: пакеты теряются на пути (учтите, что в счётчик попал и наш замер скорости)."
-  elif fgt "$RETR_PCT" 1.5; then fnd 1 client "Повторных TCP-сегментов у клиента ${RETR_PCT}%: заметные потери на пути."; fi
+  if fgt "$RETR_PCT" 5; then fnd 2 client "Повторных TCP-сегментов у клиента ${RETR_PCT}%: пакеты теряются на пути (учтите, что в счётчик попал и наш замер скорости)."
+  elif fgt "$RETR_PCT" 2; then fnd 1 client "Повторных TCP-сегментов у клиента ${RETR_PCT}%: заметные потери на пути."; fi
 
   # ---- клиент → relay ----
   for k in relay backend; do
@@ -1653,7 +2009,14 @@ analyze() {
         else fnd "$(loss_sev "$l")" c2r "Потери ${l}% до $k (прямой путь клиент → backend, справочно; пользовательский трафик ходит через relay)."; fi
       fi
     fi
-    if num_ok "$j" && [ "$k" = relay ] && fgt "$j" 15; then fnd 1 c2r "Большой джиттер до relay: ${j} мс (стандартное отклонение RTT). Это даёт рывки скорости и видео."; fi
+    if num_ok "$j" && [ "$k" = relay ] && fgt "$j" 15; then
+      local gjr; gjr=$(pval client\>gateway MDEV)
+      if num_ok "$gjr" && fgt "$gjr" 10 && awk -v a="$j" -v b="$gjr" 'BEGIN { exit !(a - b < 12) }'; then
+        fnd 0 c2r "Джиттер до relay ${j} мс почти целиком объясняется локальной сетью клиента: уже до шлюза он ${gjr} мс. К пути до relay это не относится."
+      else
+        fnd 1 c2r "Большой джиттер до relay: ${j} мс (стандартное отклонение RTT). Это даёт рывки скорости и видео."
+      fi
+    fi
     l=$(pval "client>$k-1400B" LOSS); local l0; l0=$(pval "client>$k" LOSS)
     if [ "$k" = relay ] && num_ok "$l" && num_ok "$l0" && ! fgt "$l" 99; then
       if awk -v a="$l" -v b="$l0" 'BEGIN { exit !(a - b >= 3) }'; then fnd 1 c2r "Потери растут с размером пакета: ${l0}% (56 Б) → ${l}% (1400 Б). Признак MTU/фрагментации или шейпера по размеру на пути до relay."; fi
@@ -1669,8 +2032,8 @@ analyze() {
     pf=$(awk -v f="$tfail" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / n }'); sv=$(tcp_sev "$pf")
     ps=$(awk -v f="$tslow" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / n }')
     local seg=c2r lbl="relay:443"; case $tpid in relayssh) lbl="relay:$RELAY_PORT" ;; backendssh) lbl="backend:$BACKEND_PORT (прямой путь, справочно)" ;; esac
-    if [ "$tpid" = backendssh ] && [ "$BK_MODE" = via ]; then
-      : # BACKEND намеренно закрыт снаружи; доступ через RELAY уже проверен отдельно.
+    if [ "$tpid" = backendssh ] && { [ "$BK_MODE" = via ] || [ -s "$TMPD/bk_direct.out" ]; }; then
+      : # BACKEND закрыт снаружи или причина недоступности разобрана отдельно (захват пакетов на BACKEND): двойного штрафа нет.
     else
       if [ "$sv" -gt 0 ]; then fnd "$sv" $seg "TCP-соединения к ${lbl}: отказов ${pf}% из ${tn}$(fgt "$pf" 99 && echo ' (порт не отвечает совсем)'). Это реальные потери на пути (SYN не доходит или не возвращается), для TCP это хуже, чем ICMP."; fi
       if fgt "$ps" 3 && [ "$sv" -eq 0 ] && ! fgt "$tavg" 400; then fnd 1 c2r "TCP-соединения к ${lbl}: ${ps}% попыток потратили >0.9 с (потерянный SYN ушёл на повтор). Потери есть, но соединение со второй попытки проходит."; fi
@@ -1743,6 +2106,12 @@ analyze() {
   fi
   local bv bu rd1 ru1
   bv=$(res_get via D1); bu=$(res_get via U1)
+  local bv2 bu2; bv2=$(res_get via2 D1); bu2=$(res_get via2 U1)
+  if num_ok "$bu" && num_ok "$bu2" && awk -v a="$bu" -v b="$bu2" 'BEGIN { m = (a > b) ? a : b; n = (a > b) ? b : a; exit !(n > 0 && m > n * 2) }'; then
+    fnd 1 r2b "Два замера загрузки на backend через relay разошлись более чем вдвое (${bu} и ${bu2} Мбит/с): канал нестабилен, вывод по одному прогону ненадёжен."
+  fi
+  bv=$(printf '%s\n%s\n' "$bv" "$bv2" | awk 'NF && $1 + 0 > m { m = $1 + 0 } END { if (m > 0) print m }')
+  bu=$(printf '%s\n%s\n' "$bu" "$bu2" | awk 'NF && $1 + 0 > m { m = $1 + 0 } END { if (m > 0) print m }')
   if [ -n "$bv" ] && [ -n "$d1" ] && fgt "$d1" 5; then
     if awk -v a="$bv" -v b="$d1" 'BEGIN { exit !(a < b * 0.6) }'; then fnd 1 r2b "Скачивание до backend через relay (${bv} Мбит/с) заметно хуже, чем до самого relay (${d1}): узкое место на участке relay ↔ backend."; fi
     if num_ok "$bu" && num_ok "$u1" && awk -v a="$bu" -v b="$u1" 'BEGIN { exit !(a < b * 0.6) }'; then fnd 1 r2b "Загрузка на backend через relay (${bu} Мбит/с) заметно хуже, чем на relay (${u1}): узкое место на участке relay ↔ backend."; fi
@@ -1846,8 +2215,8 @@ analyze() {
     fi
     local rp; rp=$(gv "SV_${h}_pct" "")
     if [ -n "$rp" ]; then
-      if fgt "$rp" 4; then fnd 2 $seg "$HN: за время теста повторно передано ${rp}% TCP-сегментов: потери на пути от этого сервера."
-      elif fgt "$rp" 1.5; then fnd 1 $seg "$HN: за время теста повторно передано ${rp}% TCP-сегментов (в счётчик попали и наши замеры скорости)."; fi
+      if fgt "$rp" 5; then fnd 2 $seg "$HN: за время теста повторно передано ${rp}% TCP-сегментов: потери на пути от этого сервера."
+      elif fgt "$rp" 2; then fnd 1 $seg "$HN: за время теста повторно передано ${rp}% TCP-сегментов (в счётчик попали и наши замеры скорости)."; fi
     fi
     local nic mem lis; nic=$(gv "SV_${h}_nic" 0); mem=$(gv "SV_${h}_mem" 0); lis=$(gv "SV_${h}_listen" 0)
     [ "${nic:-0}" -gt 0 ] && fnd 1 $seg "$HN: счётчики сетевой карты выросли на $nic (ошибки и потери в драйвере или очереди)."
@@ -1885,12 +2254,16 @@ analyze() {
     fi
     # асимметрия загрузки и локализация узкого места
     local dn_d dn_u raw_up
-    dn_d=$(kvn "$TMPD/bench.out" dn_down1); dn_u=$(kvn "$TMPD/bench.out" dn_up1); raw_up=$(res_get r2b S)
+    dn_d=$(kvn "$TMPD/bench.out" dn_down1); dn_u=$(kvn "$TMPD/bench.out" dn_up1); raw_up=$(res_get r2b SC1); [ -z "$raw_up" ] && raw_up=$(res_get r2b S)
     if [ -n "$cd1" ] && [ -n "$cu1" ] && awk -v d="$cd1" -v u="$cu1" 'BEGIN { exit !(d > 20 && u < d * 0.4) }'; then
       fnd 1 chain "Загрузка через цепочку (${cu1} Мбит/с) в $(fdiv "$cd1" "$cu1") раза ниже скачивания (${cd1})."
       if [ -n "$dn_u" ]; then
-        if awk -v a="$dn_u" -v b="$cu1" 'BEGIN { exit !(a > b * 1.5 && a - b > 10) }'; then fnd 1 chain "Минуя nginx загрузка ${dn_u} Мбит/с, через nginx ${cu1}: узкое место в nginx (буферы или окна HTTP/2 для stream-up, один worker на 1 ядре)."
-        else fnd 1 chain "Загрузка ${dn_u} Мбит/с и напрямую в Xray, без nginx: nginx не виноват, ограничение в Xray, туннеле relay ↔ backend или на backend."; fi
+        local pw pn; pw=$(kvn "$TMPD/bench.out" pair_win); pn=$(kvn "$TMPD/bench.out" pair_n)
+        if [ -n "$pn" ] && [ "$pn" -ge 2 ] && [ "${pw:-0}" -ge $(( (pn * 2 + 2) / 3 )) ] && awk -v a="$dn_u" -v b="$cu1" 'BEGIN { exit !(a > b * 1.5 && a - b > 10) }'; then
+          fnd 1 chain "Мимо nginx загрузка стабильно быстрее (${dn_u} против ${cu1} Мбит/с, в ${pw} из ${pn} раундов). Часть разницы — TLS на стороне тестового клиента (он работает на самом relay), поэтому сверяйте с CPU сервера: если он ниже предела, смотрите буферы и окна HTTP/2 в nginx."
+        else
+          fnd 0 chain "Через nginx ${cu1} Мбит/с, мимо него ${dn_u}: разница в пределах разброса прогретых замеров, nginx отдельным узким местом не подтверждён."
+        fi
       fi
       if [ -n "$raw_up" ] && awk -v a="$raw_up" -v b="$cu1" 'BEGIN { exit !(a > b * 2) }'; then fnd 1 chain "Сырой канал relay → backend даёт ${raw_up} Мбит/с, а через Xray-туннель ${cu1}: потери скорости в программном слое (Xray, мост, CPU), а не в сети."; fi
     fi
@@ -1901,10 +2274,22 @@ analyze() {
       wp=$(kvn "$TMPD/watch.$wh" cpu_peak); wx=$(kvn "$TMPD/watch.$wh" cpu_xray); wn=$(kvn "$TMPD/watch.$wh" cpu_nginx); wq=$(kvn "$TMPD/watch.$wh" cpu_softirq); wt=$(kvn "$TMPD/watch.$wh" cpu_hot); wc=$(kvn "$TMPD/watch.$wh" cpu_secs)
       [ -n "$wp" ] || continue
       local WS=rhost WN=RELAY; [ $wh = backend ] && { WS=bhost; WN=BACKEND; }
-      if [ "$wp" -ge 90 ]; then fnd 2 $WS "$WN: во время сквозного теста CPU упирается в предел (пик ${wp}%, ≥90% в течение ${wt} с из ${wc}; xray ${wx:-?}% ядра, nginx ${wn:-?}%, softirq ${wq:-?}%): на этом сервере скорость ограничена процессором."
-      elif [ "$wp" -ge 70 ]; then fnd 1 $WS "$WN: во время сквозного теста CPU занят до ${wp}% (xray ${wx:-?}% ядра, nginx ${wn:-?}%): запас небольшой."
+      local wsv; wsv=$(kvn "$TMPD/watch.$wh" cpu_server_est); [ -z "$wsv" ] && wsv=$wp
+      if [ "$wsv" -ge 85 ]; then fnd 2 $WS "$WN: серверная часть упирается в CPU (≈${wsv}%, всего ${wp}%; xray ${wx:-?}% ядра, nginx ${wn:-?}%, softirq ${wq:-?}%): скорость ограничена процессором этого сервера."
+      elif [ "$wsv" -ge 65 ]; then fnd 1 $WS "$WN: серверная часть занимает до ≈${wsv}% CPU при пике ${wp}% (xray ${wx:-?}% ядра, nginx ${wn:-?}%): запас небольшой."
+      elif [ "$wp" -ge 90 ]; then fnd 0 $WS "$WN: CPU занят на ${wp}%, но значительная часть — тестовый Xray-клиент на самом сервере; серверная часть ≈${wsv}%. В обычной работе предела нет."
       else fnd 0 $WS "$WN: CPU во время сквозного теста не упирается в предел (пик ${wp}%)."; fi
     done
+    # оценка потолка relay по процессору: скорость фазы, делённая на долю CPU, которую занимала серверная часть
+    local cu cdw lowc ctext
+    cu=$(kvn "$TMPD/watch.relay" ph_ng_up_ceil); cdw=$(kvn "$TMPD/watch.relay" ph_ng_dn_ceil)
+    if [ -n "$cu$cdw" ]; then
+      lowc=$(printf '%s\n%s\n' "${cu:-99999}" "${cdw:-99999}" | sort -n | head -n1)
+      ctext="Оценка потолка RELAY по процессору (без тестового клиента): вниз ≈ ${cdw:-н/д}, вверх ≈ ${cu:-н/д} Мбит/с."
+      if [ "$lowc" -lt 60 ]; then fnd 2 rhost "$ctext Это ниже типичного домашнего канала: relay станет узким местом."
+      elif [ "$lowc" -lt 120 ]; then fnd 1 rhost "$ctext Для быстрых каналов запас небольшой."
+      else fnd 0 rhost "$ctext"; fi
+    fi
   fi
   # ---- профиль скорости по секундам: всплеск, затем «полка» (признак шейпера) ----
   local bu bd pu pd
@@ -1937,6 +2322,92 @@ analyze() {
     if grep -qi 'ALPN.*h2' "$TMPD/tls.out"; then fnd 0 c2r "Relay согласует HTTP/2 (ALPN h2), как обычный веб-сервер."
     else fnd 1 c2r "Relay не согласовал HTTP/2 (ALPN h2): нетипично для современного сайта."; fi
   fi
+  # ---- повторные передачи на прямом пути ----
+  local rbd rbu rtot
+  rbd=$(kvn "$TMPD/client.deep.out" rep_down_bad); rbu=$(kvn "$TMPD/client.deep.out" rep_up_bad)
+  if [ -n "$rbd$rbu" ]; then
+    rtot=$(( ${rbd:-0} + ${rbu:-0} ))
+    if [ "$rtot" -ge 2 ]; then fnd 2 client "Передачи по 1 МБ на прямом пути к Cloudflare сорвались ${rtot} раз из 6 (вниз ${rbd:-0}, вверх ${rbu:-0}): канал или путь портят либо обрывают соединения. Повторите без Wi-Fi и VPN; если повторяется, проблема у провайдера клиента."
+    elif [ "$rtot" -eq 1 ]; then fnd 1 client "Одна передача из 6 (1 МБ) сорвалась на прямом пути к Cloudflare и не повторилась. Сигнал слабый, но его стоит перепроверить повторным прогоном."
+    else fnd 0 client "Повторные передачи по 1 МБ вниз и вверх прошли без ошибок (6 из 6)."; fi
+  fi
+  # ---- настоящий клиентский путь (по ссылке) ----
+  if [ -s "$TMPD/cc.out" ] && [ -z "$(kvget "$TMPD/cc.out" cc_skipped)" ]; then
+    local cx cdd cuu cdn2 cun clt
+    cx=$(kvget "$TMPD/cc.out" cc_exit_ip); cdd=$(kvn "$TMPD/cc.out" cc_down1); cuu=$(kvn "$TMPD/cc.out" cc_up1)
+    cdn2=$(kvn "$TMPD/cc.out" cc_downN); cun=$(kvn "$TMPD/cc.out" cc_upN); clt=$(kvn "$TMPD/cc.out" cc_lat)
+    seg_touch chain
+    if [ -z "$cx" ]; then fnd 2 chain "Клиентский Xray по вашей ссылке не получил ответа: путь клиент → relay:443 → backend не работает (журнал в отчёте)."
+    elif [ -n "$BACKEND_IP" ] && [ "$cx" != "$BACKEND_IP" ]; then fnd 2 chain "Выходной IP настоящего клиентского пути ${cx} не совпадает с IP BACKEND ${BACKEND_IP}."
+    else
+      fnd 0 chain "Настоящий клиентский путь работает: выходной IP ${cx} — BACKEND."
+      [ -n "$cdd$cuu" ] && fnd 0 chain "Настоящий клиентский путь: скачивание ${cdd:-н/д} Мбит/с (1 поток), ${cdn2:-н/д} (${ADAPT_STREAMS} потока), загрузка ${cuu:-н/д} (1 поток), ${cun:-н/д} (${ADAPT_STREAMS} потока), задержка ${clt:-н/д} мс."
+      if [ -n "$cdd" ] && [ -n "$cuu" ] && awk -v d="$cdd" -v u="$cuu" 'BEGIN { exit !(d > 20 && u < d / 3) }'; then fnd 1 chain "По настоящему пути загрузка (${cuu} Мбит/с) в $(fdiv "$cdd" "$cuu") раза ниже скачивания (${cdd}): перекос между направлениями, который чувствуют пользователи."; fi
+      [ -n "$cuu" ] && flt "$cuu" 5 && fnd 1 chain "Загрузка по настоящему пути очень низкая: ${cuu} Мбит/с."
+    fi
+  fi
+  # ---- пробы сайта relay ----
+  if [ -s "$TMPD/probe.out" ] && [ -z "$(kvget "$TMPD/probe.out" pr_skipped)" ]; then
+    local pb psv pcn
+    pb=$(kvn "$TMPD/probe.out" pr_bad); psv=$(kvget "$TMPD/probe.out" pr_server); pcn=$(kvget "$TMPD/probe.out" pr_nosni_cn)
+    if [ "${pb:-0}" -gt 0 ]; then fnd 1 c2r "Relay отвечает необычно (обрыв, пустой ответ или 5xx) на ${pb} из 13 проб: у обычного сайта такого не бывает, сканер заметит отличие. Подробности в разделе про чужие запросы."
+    else fnd 0 c2r "Relay отвечает на чужие запросы как обычный сайт: на 13 пробах обрывов и ошибок 5xx нет."; fi
+    if printf '%s' "$psv" | grep -Eq '[0-9]+\.[0-9]+'; then fnd 0 c2r "Заголовок Server показывает версию (${psv}): так делают многие сайты, но её можно скрыть (server_tokens off)."; fi
+    if [ -n "$pcn" ] && [ -n "$DOMAIN" ] && ! printf '%s' "$pcn" | grep -qi "$DOMAIN"; then fnd 0 c2r "При подключении по IP без SNI relay показывает сертификат «${pcn}», а не ${DOMAIN}: сканер по IP увидит другой сайт. Это обычное поведение веб-сервера, но если нужно, сделайте сертификат домена сертификатом по умолчанию."; fi
+  fi
+  # ---- число соединений туннеля ----
+  local tnc rcores
+  tnc=$(sed -n 's/.*соединений от BACKEND: *\([0-9][0-9]*\).*/\1/p' "$TMPD/par.surv_relay" 2>/dev/null | head -n1)
+  rcores=${RELAY_CORES:-1}
+  if [ -n "$tnc" ]; then
+    TUN_CONNS=$tnc
+    if [ "$tnc" -gt 8 ]; then fnd 1 rhost "Туннель BACKEND → RELAY состоит из ${tnc} параллельных соединений: на ${rcores} CPU выше 4–8 прироста скорости обычно нет (см. масштабирование потоков), а много одинаковых долгоживущих соединений к одному адресу — заметный поведенческий признак. Уменьшите XMUX_CONNECTIONS."
+    else fnd 0 rhost "Туннель BACKEND → RELAY: ${tnc} параллельных соединений."; fi
+  fi
+  # ---- оффлоады сетевой карты ----
+  local hh offv sgm
+  for hh in relay backend; do
+    offv=$(kvget "$TMPD/par.surv_$hh" offload); [ -n "$offv" ] || continue
+    [ $hh = relay ] && sgm=rhost || sgm=bhost
+    case "$offv" in *gro=off* | *gso=off*) fnd 1 $sgm "$(echo "$hh" | tr a-z A-Z): отключены оффлоады сетевой карты (${offv}): растёт нагрузка на CPU. Включите их (ethtool -K)." ;; esac
+  done
+  # ---- прямой доступ клиент → BACKEND: блокировка на пути или firewall ----
+  BK_STATE=""; seg_touch direct
+  if [ -s "$TMPD/bk_direct.out" ]; then
+    local bo br bt swk sws swr swi swri tmh
+    bo=$(kvget "$TMPD/bk_direct.out" bk_open); br=$(kvget "$TMPD/bk_direct.out" bk_refused); bt=$(kvget "$TMPD/bk_direct.out" bk_timeout)
+    swk=$(kvget "$TMPD/par.synw" sw_skipped); sws=$(kvn "$TMPD/par.synw" sw_syn); swr=$(kvn "$TMPD/par.synw" sw_rtcp); swi=$(kvn "$TMPD/par.synw" sw_icmp); swri=$(kvn "$TMPD/par.synw" sw_ricmp)
+    tmh=""
+    if [ -s "$TMPD/bk_tcpmtr.out" ]; then local tr; tr=$(mtr_analyze "$TMPD/bk_tcpmtr.out"); IFS='|' read -r _ _ _ _ _ tmh <<<"$tr"; fi
+    if [ -n "$bo" ]; then
+      BK_STATE=open
+      fnd 0 direct "BACKEND достижим с клиента напрямую: открыты порты ${bo}. Это не ошибка, но для скрытности лучше открывать на BACKEND только relay."
+    elif [ -n "$br" ]; then
+      BK_STATE=reachable
+      fnd 0 direct "BACKEND достижим с клиента (порты ${br} отвечают отказом RST): пакеты доходят в обе стороны, блокировки на пути нет."
+    elif [ -n "$bt" ]; then
+      if [ -n "$swk" ] || [ -z "$(kvget "$TMPD/par.synw" sw_syn)" ]; then
+        BK_STATE=unknown
+        fnd 1 direct "С клиента нет ответа от BACKEND ни на одном порту (${bt}), а захват пакетов на BACKEND недоступен (нужен SSH-доступ к BACKEND и python3): отличить firewall от блокировки на пути нельзя."
+      elif [ "${sws:-0}" -eq 0 ]; then
+        BK_STATE=blocked_in
+        fnd 2 direct "Пакеты клиента не доходят до BACKEND: за время проб на BACKEND не пришло ни одного SYN от вашего адреса, хотя с relay те же порты открыты. Это блокировка или «полубан» на пути клиент → BACKEND (провайдер клиента, транзит или адрес/подсеть BACKEND в списках оператора).${tmh:+ Последний ответивший хоп TCP-трассы: ${tmh}.} VPN при этом работает, потому что идёт через relay."
+      elif [ "${swr:-0}" -eq 0 ]; then
+        BK_STATE=firewall
+        fnd 0 direct "Пакеты клиента доходят до BACKEND (SYN от вас: ${sws}), но он не отвечает: порты открыты только для relay (firewall BACKEND). Это ваша настройка, а не блокировка провайдера; скрытности это помогает."
+      else
+        BK_STATE=blocked_out
+        fnd 2 direct "BACKEND отвечает клиенту (${swr} ответов SYN-ACK или RST), но ответы до клиента не доходят: блокировка «полубан» на обратном пути (провайдер клиента или транзит)."
+      fi
+    fi
+    if [ -n "$swi" ] && [ "${swi:-0}" -gt 0 ] && [ "${swri:-0}" -gt 0 ] && [ "$(kvget "$TMPD/bk_direct.out" bk_icmp_loss)" = 100 ]; then
+      fnd 1 direct "BACKEND получил ICMP от клиента и ответил (${swri} ответов), но клиент их не получил: ответы теряются на обратном пути."
+    fi
+  fi
+  # ---- SSH relay виден из интернета ----
+  local tpv tpn tpo
+  tpv="${TP_relayssh:-}"
+  if [ -n "$tpv" ]; then read -r tpn tpo _ <<<"$tpv"; [ "${tpo:-0}" -gt 0 ] && fnd 0 rhost "SSH на RELAY (порт ${RELAY_PORT}) открыт из интернета: сканер увидит OpenSSH. Для обычного сервера это нормально; доступ можно ограничить списком адресов, если ваш IP постоянен."; fi
 }
 for h in relay backend; do
   if [ "$h" = relay ] && [ $RELAY_OK -eq 1 ]; then
@@ -1995,10 +2466,11 @@ segline rhost "RELAY (сервер)" ""
 segline r2b "RELAY ↔ BACKEND (участок 2)" "$detail_r2b"
 segline bhost "BACKEND (сервер)" ""
 segline b2n "BACKEND → ИНТЕРНЕТ (участок 3)" "$detail_b2n"
+[ -n "${BK_STATE:-}" ] && segline direct "КЛИЕНТ → BACKEND напрямую (справочно, не часть цепочки)" ""
 segline chain "RELAY → BACKEND → ИНТЕРНЕТ (Xray)" "$detail_chain"
 
 seg_name() {
-  case "$1" in client) echo "клиент" ;; c2r) echo "клиент→relay" ;; rhost) echo "relay" ;; r2b) echo "relay↔backend" ;; bhost) echo "backend" ;; b2n) echo "backend→интернет" ;; chain) echo "цепочка" ;; *) echo "$1" ;; esac
+  case "$1" in client) echo "клиент" ;; c2r) echo "клиент→relay" ;; rhost) echo "relay" ;; r2b) echo "relay↔backend" ;; bhost) echo "backend" ;; b2n) echo "backend→интернет" ;; chain) echo "цепочка" ;; direct) echo "клиент→BACKEND напрямую" ;; *) echo "$1" ;; esac
 }
 emit ""
 emit "${B}  Все наблюдения${R}"
@@ -2016,35 +2488,62 @@ done
 
 # ---------- сводная оценка ----------
 fmt1() { awk -v a="$1" 'BEGIN { printf "%.0f", a + 0 }'; }
-pen() { SC_SPEED=$((SC_SPEED - $1)); }
+PEN_LIST=(); SPN_LIST=()
+pen() { SC_SPEED=$((SC_SPEED - $1)); PEN_LIST+=("−$1  $2"); }
+spen() { SC_STEALTH=$((SC_STEALTH - $1)); SPN_LIST+=("−$1  $2"); }
+seg_owner() {
+  case "$1" in
+    client) echo "канал, Wi-Fi и оборудование клиента (вне ratburrow)" ;;
+    direct) echo "провайдер клиента или транзит, если пакеты не доходят; firewall BACKEND, если доходят (ваша настройка)" ;;
+    c2r) echo "провайдер клиента и маршрут до relay (вне ratburrow)" ;;
+    rhost | bhost) echo "сервер: настройки ratburrow или тариф хостера (смотрите текст)" ;;
+    r2b) echo "стык между хостерами; ratburrow влияет числом соединений туннеля" ;;
+    b2n) echo "хостер backend (вне ratburrow)" ;;
+    chain) echo "ratburrow: Xray, nginx, мост, настройки туннеля" ;;
+    *) echo "" ;;
+  esac
+}
 SC_SPEED=100; SC_STEALTH=100; STEALTH_KNOWN=0
 # Штрафуем по одному разу за участок и только по максимальной серьёзности:
 # несколько связанных симптомов одного узкого места не должны обрушать оценку повторно.
-for seg in client c2r rhost r2b bhost b2n chain; do
-  maxsev=0
+for seg in client direct c2r rhost r2b bhost b2n chain; do
+  maxsev=0; first=""
   for i in "${!F_SEV[@]}"; do
-    if [ "${F_SEG[$i]}" = "$seg" ] && [ "${F_SEV[$i]}" -gt "$maxsev" ]; then maxsev=${F_SEV[$i]}; fi
+    if [ "${F_SEG[$i]}" = "$seg" ] && [ "${F_SEV[$i]}" -gt "$maxsev" ]; then maxsev=${F_SEV[$i]}; first="${F_TXT[$i]}"; fi
   done
-  case "$seg" in client) m=1 ;; *) m=2 ;; esac
-  case "$maxsev" in 2) pen $((9 * m)) ;; 1) pen $((3 * m)) ;; esac
+  case "$seg" in client | direct) m=1 ;; *) m=2 ;; esac
+  case "$maxsev" in
+    2) pen $((9 * m)) "$(seg_name "$seg"): ${first:0:95}" ;;
+    1) pen $((3 * m)) "$(seg_name "$seg"): ${first:0:95}" ;;
+  esac
 done
+# скорость цепочки: если есть замер по настоящему клиентскому пути, берём его, иначе замер Xray-клиента на relay
 cd1=$(kvget "$TMPD/bench.out" down1); cd4=$(kvget "$TMPD/bench.out" down4); cu1=$(kvget "$TMPD/bench.out" up1)
 cdn=""; [ -n "$cd4" ] && cdn=$cd4; [ -z "$cdn" ] && cdn=$cd1
-if num_ok "$cu1"; then if flt "$cu1" 20; then pen 15; elif flt "$cu1" 50; then pen 8; elif flt "$cu1" 100; then pen 3; fi; fi
-if num_ok "$cdn"; then if flt "$cdn" 20; then pen 15; elif flt "$cdn" 50; then pen 8; elif flt "$cdn" 100; then pen 3; fi; fi
-ch_ratio=""; if num_ok "$cdn" && num_ok "$cu1" && fgt "$cu1" 0.1; then ch_ratio=$(fdiv "$cdn" "$cu1"); if fgt "$ch_ratio" 3; then pen 15; elif fgt "$ch_ratio" 2; then pen 8; elif fgt "$ch_ratio" 1.5; then pen 3; fi; fi
+ccd=$(kvn "$TMPD/cc.out" cc_down1); ccdn=$(kvn "$TMPD/cc.out" cc_downN); ccu=$(kvn "$TMPD/cc.out" cc_up1); ccun=$(kvn "$TMPD/cc.out" cc_upN)
+CH_SRC="Xray-клиент на relay"
+if [ -n "$ccd" ] && [ -n "$ccu" ]; then CH_SRC="настоящий клиентский путь"; cdn=${ccdn:-$ccd}; cu1=$ccu; fi
+if num_ok "$cu1"; then if flt "$cu1" 20; then pen 15 "загрузка по цепочке ${cu1} Мбит/с"; elif flt "$cu1" 50; then pen 8 "загрузка по цепочке ${cu1} Мбит/с"; elif flt "$cu1" 100; then pen 3 "загрузка по цепочке ${cu1} Мбит/с"; fi; fi
+if num_ok "$cdn"; then if flt "$cdn" 20; then pen 15 "скачивание по цепочке ${cdn} Мбит/с"; elif flt "$cdn" 50; then pen 8 "скачивание по цепочке ${cdn} Мбит/с"; elif flt "$cdn" 100; then pen 3 "скачивание по цепочке ${cdn} Мбит/с"; fi; fi
+ch_ratio=""
+if num_ok "$cdn" && num_ok "$cu1" && fgt "$cu1" 0.1; then
+  ch_ratio=$(fdiv "$cdn" "$cu1")
+  if fgt "$ch_ratio" 3; then pen 15 "перекос скачивание/загрузка по цепочке ${ch_ratio}×"; elif fgt "$ch_ratio" 2; then pen 8 "перекос скачивание/загрузка по цепочке ${ch_ratio}×"; elif fgt "$ch_ratio" 1.5; then pen 3 "перекос скачивание/загрузка по цепочке ${ch_ratio}×"; fi
+fi
 [ "$SC_SPEED" -lt 0 ] && SC_SPEED=0
-# скрытность: параметры TLS relay, «заморозка», видимый сайт
+# скрытность: параметры TLS relay, реакция на чужие запросы, «заморозка», число соединений туннеля
 if [ -s "$TMPD/tls.out" ]; then
   STEALTH_KNOWN=1
-  if [ "$(kvget "$TMPD/tls.out" tls)" != ok ]; then SC_STEALTH=$((SC_STEALTH - 50))
+  if [ "$(kvget "$TMPD/tls.out" tls)" != ok ]; then spen 50 "TLS-рукопожатие с relay не удалось"
   else
-    grep -q 'TLSv1\.3' "$TMPD/tls.out" || SC_STEALTH=$((SC_STEALTH - 25))
-    grep -qi 'ALPN.*h2' "$TMPD/tls.out" || SC_STEALTH=$((SC_STEALTH - 10))
-    case "$(kvget "$TMPD/tls.out" cert)" in expired) SC_STEALTH=$((SC_STEALTH - 40)) ;; 7d) SC_STEALTH=$((SC_STEALTH - 30)) ;; 20d) SC_STEALTH=$((SC_STEALTH - 10)) ;; esac
+    grep -q 'TLSv1\.3' "$TMPD/tls.out" || spen 25 "relay отвечает не по TLS 1.3"
+    grep -qi 'ALPN.*h2' "$TMPD/tls.out" || spen 10 "relay не согласует HTTP/2"
+    case "$(kvget "$TMPD/tls.out" cert)" in expired) spen 40 "сертификат просрочен" ;; 7d) spen 30 "сертификат истекает менее чем через 7 дней" ;; 20d) spen 10 "сертификат истекает менее чем через 20 дней" ;; esac
   fi
-  [ -z "$DOMAIN" ] || [ -n "${RL_TTFB:-}" ] || SC_STEALTH=$((SC_STEALTH - 15))
-  fz=$(res_get relay D1); if num_ok "$fz" && flt "$fz" 0.3; then SC_STEALTH=$((SC_STEALTH - 40)); fi
+  [ -z "$DOMAIN" ] || [ -n "${RL_TTFB:-}" ] || spen 15 "сайт relay по домену не отвечает"
+  fz=$(res_get relay D1); if num_ok "$fz" && flt "$fz" 0.3; then spen 40 "крупные передачи с relay почти встают («заморозка»)"; fi
+  prb=$(kvn "$TMPD/probe.out" pr_bad); if [ -n "$prb" ] && [ "$prb" -gt 0 ]; then n=$((prb * 10)); [ $n -gt 30 ] && n=30; spen $n "relay отвечает необычно на $prb проб(ы) сайта"; fi
+  if [ -n "${TUN_CONNS:-}" ] && [ "$TUN_CONNS" -gt 8 ]; then spen 5 "в туннеле ${TUN_CONNS} параллельных соединений"; fi
   [ "$SC_STEALTH" -lt 0 ] && SC_STEALTH=0
 fi
 if [ $STEALTH_KNOWN -eq 1 ]; then SC_ALL=$(( (SC_SPEED * 6 + SC_STEALTH * 4) / 10 )); else SC_ALL=$SC_SPEED; fi
@@ -2055,58 +2554,150 @@ emit ""; emit ""
 if [ $IS_TTY -eq 1 ]; then emit "${ACC}══${R} ${PL_N} СВОДКА ${R}${PL_T} оценка канала и главные проблемы ${R}"; else emit "══ СВОДКА: оценка канала и главные проблемы"; fi
 emit ""
 emit "  ${B}Общая оценка${R}      $(scchip "$SC_ALL")"
-emit "  Скорость            $(scchip "$SC_SPEED")   ${D}насколько быстро и ровно работает цепочка${R}"
-if [ $STEALTH_KNOWN -eq 1 ]; then emit "  Скрытность          $(scchip "$SC_STEALTH")   ${D}TLS, HTTP/2, сертификат, видимый сайт, отсутствие «заморозки»${R}"
+emit "  Скорость            $(scchip "$SC_SPEED")   ${D}насколько быстро и ровно работает цепочка (по участкам и замерам)${R}"
+if [ $STEALTH_KNOWN -eq 1 ]; then emit "  Скрытность          $(scchip "$SC_STEALTH")   ${D}по доступным признакам: TLS, HTTP/2, сертификат, ответы на чужие запросы, «заморозка», число соединений туннеля${R}"
 else emit "  Скрытность          $(chip info "нет данных")   ${D}не удалось проверить TLS relay (нужен openssl и домен)${R}"; fi
+if [ ${#PEN_LIST[@]} -gt 0 ]; then
+  emit "  ${D}из чего сложена оценка скорости (баллы вычитаются из 100):${R}"
+  for i in "${!PEN_LIST[@]}"; do [ "$i" -lt 6 ] && emit "    ${D}${PEN_LIST[$i]}${R}"; done
+fi
+if [ ${#SPN_LIST[@]} -gt 0 ]; then
+  emit "  ${D}из чего сложена оценка скрытности:${R}"
+  for i in "${!SPN_LIST[@]}"; do [ "$i" -lt 6 ] && emit "    ${D}${SPN_LIST[$i]}${R}"; done
+fi
+emit "  ${D}условия: замеры скорости цепочки взяты с источника «${CH_SRC}»; профиль нагрузки «${ADAPT_CLASS}».${R}"
+if [ -z "${CLIENT_LINK:-}" ] && [ $VPN_ACTIVE -eq 0 ]; then
+  emit "  ${D}VPN был выключен и ссылка клиента не передана: клиентские замеры к Cloudflare показывают прямой канал, а не цепочку. Для настоящего пути передайте ссылку клиента (vless://) при запуске.${R}"
+fi
 
-mrow() { # название | значение | вид (ok warn bad info)
-  emit "  $(padc "$1" 46) $(padc "$2" 34) $(chip "$3" "$4")"
+MR_L=(); MR_V=(); MR_K=(); MR_T=()
+mrow() { MR_L+=("$1"); MR_V+=("$2"); MR_K+=("$3"); MR_T+=("$4"); }
+mflush() {
+  local i w1=0 w2=0
+  for i in "${!MR_L[@]}"; do [ ${#MR_L[$i]} -gt $w1 ] && w1=${#MR_L[$i]}; [ ${#MR_V[$i]} -gt $w2 ] && w2=${#MR_V[$i]}; done
+  for i in "${!MR_L[@]}"; do emit "  $(padc "${MR_L[$i]}" $w1)  $(padc "${MR_V[$i]}" $w2)  $(chip "${MR_K[$i]}" "${MR_T[$i]}")"; done
+  MR_L=(); MR_V=(); MR_K=(); MR_T=()
 }
 kind_up() { if ! num_ok "$1"; then echo info; elif flt "$1" "$2"; then echo bad; elif flt "$1" "$3"; then echo warn; else echo ok; fi; }
-emit ""; emit "${B}  Метрики состояния канала${R}"
+word_up() { case "$1" in ok) echo ОК ;; warn) echo СРЕДНЯЯ ;; bad) echo НИЗКАЯ ;; *) echo ИНФО ;; esac; }
+word_ratio() { case "$1" in ok) echo ОК ;; warn) echo ПЕРЕКОС ;; bad) echo СИЛЬНЫЙ\ ПЕРЕКОС ;; *) echo ИНФО ;; esac; }
+sev_word() { case "$1" in 0) echo ОК ;; 1) echo ВНИМАНИЕ ;; *) echo ПЛОХО ;; esac; }
+sev_kind() { case "$1" in 0) echo ok ;; 1) echo warn ;; *) echo bad ;; esac; }
+ratio_kind() { if fgt "$1" "$3"; then echo bad; elif fgt "$1" "$2"; then echo warn; else echo ok; fi; }
+
+emit ""; emit "${B}  Метрики: клиент и участок до relay${R}"
 v1=$(pval client\>relay AVG); v2=$(pval client\>relay MDEV); v3=$(pval client\>relay LOSS)
+gj=$(pval client\>gateway MDEV); gv=$(pval client\>gateway AVG)
+if num_ok "$gj"; then if fgt "$gj" 10; then k=warn; tt=НЕСТАБИЛЬНА; else k=ok; tt=ОК; fi; mrow "Локальная сеть клиента (до шлюза)" "RTT ${gv} мс, джиттер ${gj} мс" $k $tt; fi
 if num_ok "$v1"; then if fgt "$v1" 80; then k=bad; elif fgt "$v1" 40; then k=warn; else k=ok; fi; mrow "Задержка клиент → relay" "${v1} мс, джиттер ${v2} мс" $k "$([ $k = ok ] && echo ОК || echo ВНИМАНИЕ)"; fi
-if num_ok "$v3"; then k=$(loss_sev "$v3"); case $k in 0) kk=ok; tt=ОК ;; 1) kk=warn; tt=ВНИМАНИЕ ;; *) kk=bad; tt=ПЛОХО ;; esac; mrow "Потери клиент → relay (ICMP)" "${v3}%" $kk $tt; fi
+if num_ok "$v3"; then k=$(loss_sev "$v3"); mrow "Потери клиент → relay (ICMP)" "${v3}%" "$(sev_kind $k)" "$(sev_word $k)"; fi
 rd=$(res_get relay D1); ru=$(res_get relay U1); rd4=$(res_get relay D4); ru4=$(res_get relay U4)
 if num_ok "$rd" && num_ok "$ru"; then
   mn=$(awk -v a="$rd" -v b="$ru" 'BEGIN { print (a < b) ? a : b }'); k=$(kind_up "$mn" 20 60)
-  mrow "Скорость клиент ↔ relay ↓ / ↑ (1 поток)" "$(fmt1 "$rd") / $(fmt1 "$ru") Мбит/с" $k "$([ $k = ok ] && echo ОК || { [ $k = warn ] && echo НИЗКАЯ || echo ОЧЕНЬ\ НИЗКАЯ; })"
-  if fgt "$ru" 0.1; then ra=$(fdiv "$rd" "$ru"); if fgt "$ra" 3; then k=bad; elif fgt "$ra" 1.7; then k=warn; else k=ok; fi; mrow "Асимметрия клиент ↔ relay (↓ / ↑)" "${ra}×" $k "$([ $k = ok ] && echo ОК || echo ПЕРЕКОС)"; fi
+  mrow "Скорость клиент ↔ relay ↓ / ↑ (SSH, 1 поток)" "$(fmt1 "$rd") / $(fmt1 "$ru") Мбит/с" $k "$(word_up $k)"
+  if fgt "$ru" 0.1; then ra=$(fdiv "$rd" "$ru"); mrow "Асимметрия клиент ↔ relay (↓ / ↑)" "${ra}×" "$(ratio_kind "$ra" 1.7 3)" "$(word_ratio "$(ratio_kind "$ra" 1.7 3)")"; fi
 fi
 if [ "$(res_get relay BU)" = 1 ]; then mrow "Профиль загрузки на relay" "всплеск, затем ~$(fmt1 "$(res_get relay PU)") Мбит/с" warn "ШЕЙПЕР"
 elif [ -n "$(res_get relay BU)" ]; then mrow "Профиль загрузки на relay" "ровный" ok "ОК"; fi
-if num_ok "$sc1" 2>/dev/null && num_ok "$scb"; then mrow "Канал relay → backend (1 поток / потолок)" "$(fmt1 "$sc1") / $(fmt1 "$scb") Мбит/с, ${scn} пот." info "ИНФО"; fi
-rr=$(res_get b2r SCBEST); [ -z "$rr" ] && rr=$(res_get b2r S)
-sc1=$(res_get r2b SC1); scb=$(res_get r2b SCBEST); scn=$(res_get r2b SCN)
-rf=$scb; [ -z "$rf" ] && rf=$(res_get r2b S)
-if num_ok "$rf" && num_ok "$rr" && fgt "$rf" 0.1; then ra=$(fdiv "$rr" "$rf"); if fgt "$ra" 4; then k=bad; elif fgt "$ra" 2; then k=warn; else k=ok; fi; mrow "Асимметрия relay ↔ backend (обратно / вперёд)" "${ra}×" $k "$([ $k = ok ] && echo ОК || echo ПЕРЕКОС)"; fi
-if num_ok "$cdn" && num_ok "$cu1"; then
-  mn=$(awk -v a="$cdn" -v b="$cu1" 'BEGIN { print (a < b) ? a : b }'); k=$(kind_up "$mn" 20 50)
-  mrow "Скорость цепочки ↓ / ↑ (через Xray)" "$(fmt1 "$cdn") / $(fmt1 "$cu1") Мбит/с" $k "$([ $k = ok ] && echo ОК || { [ $k = warn ] && echo СРЕДНЯЯ || echo НИЗКАЯ; })"
-  if [ -n "$ch_ratio" ]; then if fgt "$ch_ratio" 3; then k=bad; elif fgt "$ch_ratio" 1.7; then k=warn; else k=ok; fi; mrow "Асимметрия цепочки (↓ / ↑)" "${ch_ratio}×" $k "$([ $k = ok ] && echo ОК || echo ПЕРЕКОС)"; fi
+fz=$(res_get relay D1)
+if num_ok "$fz"; then if flt "$fz" 0.3; then mrow "«Заморозка» потока после ~16 КБ" "обнаружена" bad ЕСТЬ; else mrow "«Заморозка» потока после ~16 КБ" "не обнаружена" ok ОК; fi; fi
+if [ -n "$(kvget "$TMPD/client.deep.out" rep_down_bad)" ]; then
+  rt=$(( $(num0 "$(kvget "$TMPD/client.deep.out" rep_down_bad)") + $(num0 "$(kvget "$TMPD/client.deep.out" rep_up_bad)") ))
+  if [ "$rt" -eq 0 ]; then mrow "Повторные передачи 1 МБ (прямой путь)" "6 из 6 без ошибок" ok ОК; elif [ "$rt" -eq 1 ]; then mrow "Повторные передачи 1 МБ (прямой путь)" "1 ошибка из 6" warn ВНИМАНИЕ; else mrow "Повторные передачи 1 МБ (прямой путь)" "$rt ошибок из 6" bad ПЛОХО; fi
 fi
-lt=$(kvget "$TMPD/bench.out" lat_ttfb)
-if num_ok "$lt" && [ "$lt" -gt 0 ]; then if [ "$lt" -gt 500 ]; then k=bad; elif [ "$lt" -gt 250 ]; then k=warn; else k=ok; fi; mrow "Задержка через цепочку (до 1-го байта)" "${lt} мс" $k "$([ $k = ok ] && echo ОК || echo ВЫСОКАЯ)"; fi
+case "${BK_STATE:-}" in
+  open) mrow "Прямой доступ клиент → BACKEND" "открыты порты, достижим" info "ИНФО" ;;
+  reachable) mrow "Прямой доступ клиент → BACKEND" "достижим (порты закрыты, ответ RST)" ok "ОК" ;;
+  firewall) mrow "Прямой доступ клиент → BACKEND" "закрыт firewall BACKEND, пакеты доходят" ok "ОЖИДАЕМО" ;;
+  blocked_in) mrow "Прямой доступ клиент → BACKEND" "пакеты до BACKEND не доходят" bad "БЛОКИРОВКА" ;;
+  blocked_out) mrow "Прямой доступ клиент → BACKEND" "ответы BACKEND до клиента не доходят" bad "БЛОКИРОВКА" ;;
+  unknown) mrow "Прямой доступ клиент → BACKEND" "нет ответа, причина не определена" warn "НЕЯСНО" ;;
+esac
+mflush
+
+emit ""; emit "${B}  Метрики: участок relay ↔ backend и серверы${R}"
+sc1=$(res_get r2b SC1); scb=$(res_get r2b SCBEST); scn=$(res_get r2b SCN)
+rr=$(res_get b2r SCBEST); [ -z "$rr" ] && rr=$(res_get b2r S)
+rf=$scb; [ -z "$rf" ] && rf=$(res_get r2b S)
+if num_ok "$sc1" && num_ok "$scb"; then mrow "Канал relay → backend (1 поток / потолок)" "$(fmt1 "$sc1") / $(fmt1 "$scb") Мбит/с, потолок при ${scn} пот." info "ИНФО"; fi
+if num_ok "$rf" && num_ok "$rr" && fgt "$rf" 0.1; then ra=$(fdiv "$rr" "$rf"); mrow "Асимметрия relay ↔ backend (обратно / вперёд)" "${ra}×" "$(ratio_kind "$ra" 2 4)" "$(word_ratio "$(ratio_kind "$ra" 2 4)")"; fi
 for h in relay backend; do
   [ -s "$TMPD/watch.$h" ] || continue
   wp=$(kvn "$TMPD/watch.$h" cpu_peak); [ -n "$wp" ] || continue
-  if [ "$wp" -ge 90 ]; then k=bad; tt=УПОР; elif [ "$wp" -ge 70 ]; then k=warn; tt=ВЫСОКАЯ; else k=ok; tt=ОК; fi
+  wsv=$(kvn "$TMPD/watch.$h" cpu_server_est); [ -z "$wsv" ] && wsv=$wp
+  if [ "$wsv" -ge 85 ]; then k=bad; tt=УПОР; elif [ "$wsv" -ge 65 ]; then k=warn; tt=ВЫСОКАЯ; else k=ok; tt=ОК; fi
   stv=$(gv "SV_${h}_steal" "")
-  mrow "CPU $(echo $h | tr a-z A-Z) под нагрузкой (пик 5 с)" "${wp}%$( [ -n "$stv" ] && echo ", steal ${stv}%")" $k $tt
+  mrow "CPU $(echo $h | tr a-z A-Z): сервер (пик всего)" "≈${wsv}% (${wp}%)$( [ -n "$stv" ] && echo ", steal ${stv}%")" $k $tt
 done
+cu=$(kvn "$TMPD/watch.relay" ph_ng_up_ceil); cdw=$(kvn "$TMPD/watch.relay" ph_ng_dn_ceil)
+if [ -n "$cu$cdw" ]; then
+  lowc=$(printf '%s\n%s\n' "${cu:-99999}" "${cdw:-99999}" | sort -n | head -n1)
+  if [ "$lowc" -lt 60 ]; then k=bad; elif [ "$lowc" -lt 120 ]; then k=warn; else k=ok; fi
+  mrow "Оценка потолка RELAY по CPU (↓ / ↑)" "≈ ${cdw:-н/д} / ${cu:-н/д} Мбит/с" $k "$(word_up $k)"
+fi
 for h in relay backend; do
   pv=$(gv "SV_${h}_pct" ""); [ -n "$pv" ] || continue
-  k=$(tcp_sev "$pv"); case $k in 0) kk=ok; tt=ОК ;; 1) kk=warn; tt=ВНИМАНИЕ ;; *) kk=bad; tt=ПЛОХО ;; esac
-  mrow "Повторы TCP на $(echo $h | tr a-z A-Z) за тест" "${pv}%" $kk $tt
+  k=$(retr_sev "$pv"); mrow "Повторы TCP на $(echo $h | tr a-z A-Z) за тест" "${pv}%" "$(sev_kind $k)" "$(sev_word $k)"
 done
+if [ -n "${TUN_CONNS:-}" ]; then if [ "$TUN_CONNS" -gt 8 ]; then k=warn; tt=МНОГО; else k=ok; tt=ОК; fi; mrow "Соединений в туннеле BACKEND → RELAY" "$TUN_CONNS" $k $tt; fi
+if grep -q 'версии различаются' "$TMPD/par.surv_relay" 2>/dev/null; then mrow "Версии Xray RELAY / BACKEND" "различаются" warn ВНИМАНИЕ; fi
+mflush
+
+emit ""; emit "${B}  Метрики: цепочка целиком${R}"
+if num_ok "$cdn" && num_ok "$cu1"; then
+  mn=$(awk -v a="$cdn" -v b="$cu1" 'BEGIN { print (a < b) ? a : b }'); k=$(kind_up "$mn" 20 50)
+  mrow "Скорость цепочки ↓ / ↑ (${CH_SRC})" "$(fmt1 "$cdn") / $(fmt1 "$cu1") Мбит/с" $k "$(word_up $k)"
+  [ -n "$ch_ratio" ] && mrow "Асимметрия цепочки (↓ / ↑)" "${ch_ratio}×" "$(ratio_kind "$ch_ratio" 1.7 3)" "$(word_ratio "$(ratio_kind "$ch_ratio" 1.7 3)")"
+fi
+u1min=$(kvget "$TMPD/bench.out" up1_min); u1max=$(kvget "$TMPD/bench.out" up1_max)
+if num_ok "$u1min" && num_ok "$u1max" && fgt "$u1min" 0.1; then ra=$(fdiv "$u1max" "$u1min"); if fgt "$ra" 2; then k=warn; tt=РАЗБРОС; else k=ok; tt=СТАБИЛЬНО; fi; mrow "Разброс загрузки по 3 замерам (мин – макс)" "${u1min} – ${u1max} Мбит/с" $k $tt; fi
+lt=$(kvget "$TMPD/bench.out" lat_ttfb); [ -n "$ccd" ] && lt=$(kvn "$TMPD/cc.out" cc_lat)
+if num_ok "$lt" && [ "$lt" -gt 0 ]; then if [ "$lt" -gt 500 ]; then k=bad; elif [ "$lt" -gt 250 ]; then k=warn; else k=ok; fi; mrow "Задержка через цепочку (до 1-го байта)" "${lt} мс" $k "$([ $k = ok ] && echo ОК || echo ВЫСОКАЯ)"; fi
+mflush
+
+emit ""; emit "${B}  Метрики: скрытность${R}"
 if [ -s "$TMPD/tls.out" ] && [ "$(kvget "$TMPD/tls.out" tls)" = ok ]; then
   tv=$(grep -o 'TLSv1\.[23]' "$TMPD/tls.out" | head -n1); av=h2; grep -qi 'ALPN.*h2' "$TMPD/tls.out" || av="нет h2"
   if [ "$tv" = TLSv1.3 ] && [ "$av" = h2 ]; then k=ok; tt=ОК; else k=warn; tt=НЕТИПИЧНО; fi
   mrow "TLS relay" "${tv:-?}, ${av}, сертификат: $(kvget "$TMPD/tls.out" cert)" $k $tt
 fi
-fz=$(res_get relay D1)
-if num_ok "$fz"; then if flt "$fz" 0.3; then mrow "«Заморозка» потока после ~16 КБ" "обнаружена" bad ЕСТЬ; else mrow "«Заморозка» потока после ~16 КБ" "не обнаружена" ok ОК; fi; fi
-if grep -q 'версии различаются' "$TMPD/par.surv_relay" 2>/dev/null; then mrow "Версии Xray RELAY / BACKEND" "различаются" warn ВНИМАНИЕ; fi
+if [ -s "$TMPD/probe.out" ] && [ -z "$(kvget "$TMPD/probe.out" pr_skipped)" ]; then
+  prb=$(kvn "$TMPD/probe.out" pr_bad)
+  if [ "${prb:-0}" -eq 0 ]; then mrow "Ответы relay на чужие запросы" "13 из 13 как у обычного сайта" ok ОК; else mrow "Ответы relay на чужие запросы" "необычно на ${prb} из 13" warn ВНИМАНИЕ; fi
+fi
+mflush
+if [ -z "$(kvget "$TMPD/tls.out" tls)" ] && [ ! -s "$TMPD/probe.out" ]; then emit "  ${D}данных о скрытности нет${R}"; fi
+
+# ---------- сравнение с прошлым прогоном ----------
+rbkv() { printf '#RB %s=%s\n' "$1" "$2" | rawo; }
+rb_prev=$(ls -1 "$(report_dir)"/rbcheker_*.txt 2>/dev/null | sort | tail -n1)
+CMP_KEYS=(score_all score_speed score_stealth relay_rtt relay_jit relay_loss c2r_d1 c2r_u1 chain_down chain_up chain_lat relay_ceil_dn relay_ceil_up cpu_relay_srv retr_relay retr_backend steal_backend tun_conns probe_bad gw_jit)
+CMP_LBL=("Общая оценка" "Оценка скорости" "Оценка скрытности" "RTT до relay, мс" "Джиттер до relay, мс" "Потери до relay, %" "Скорость client↔relay вниз" "Скорость client↔relay вверх" "Цепочка вниз, Мбит/с" "Цепочка вверх, Мбит/с" "Задержка цепочки, мс" "Потолок relay вниз, Мбит/с" "Потолок relay вверх, Мбит/с" "CPU сервера relay, %" "Повторы TCP relay, %" "Повторы TCP backend, %" "Steal backend, %" "Соединений туннеля" "Необычных ответов relay" "Джиттер локальной сети, мс")
+# 1 — больше лучше, 0 — меньше лучше
+CMP_DIR=(1 1 1 0 0 0 1 1 1 1 0 1 1 0 0 0 0 0 0 0)
+CMP_NOW=(
+  "$SC_ALL" "$SC_SPEED" "$([ $STEALTH_KNOWN -eq 1 ] && echo $SC_STEALTH)" "$v1" "$v2" "$v3"
+  "$rd" "$ru" "$cdn" "$cu1" "$lt" "$cdw" "$cu" "$(kvn "$TMPD/watch.relay" cpu_server_est)"
+  "$(gv SV_relay_pct '')" "$(gv SV_backend_pct '')" "$(gv SV_backend_steal '')" "${TUN_CONNS:-}" "$(kvn "$TMPD/probe.out" pr_bad)" "$gj"
+)
+if [ -n "$rb_prev" ]; then
+  emit ""; emit "${B}  Сравнение с прошлым прогоном${R} ${D}($(basename "$rb_prev" .txt | sed 's/^rbcheker_//; s/_/ /'))${R}"
+  cmp_n=0
+  for i in "${!CMP_KEYS[@]}"; do
+    pv=$(sed -n "s/^#RB ${CMP_KEYS[$i]}=//p" "$rb_prev" 2>/dev/null | head -n1); nv="${CMP_NOW[$i]}"
+    num_ok "$pv" && num_ok "$nv" || continue
+    cmp_n=$((cmp_n + 1))
+    dl=$(awk -v a="$pv" -v b="$nv" 'BEGIN { if (a + 0 == 0) { if (b + 0 == 0) print 0; else print 100 } else printf "%.0f", (b - a) * 100 / a }')
+    if [ "${CMP_DIR[$i]}" = 1 ]; then good=$dl; else good=$((0 - dl)); fi
+    thr=10
+    case "${CMP_KEYS[$i]}" in score_*) good=$(awk -v a="$pv" -v b="$nv" 'BEGIN { printf "%.0f", b - a }'); thr=5 ;; esac   # оценки сравниваем в баллах, остальное в процентах
+    if [ "$good" -ge $thr ]; then k=ok; tt=ЛУЧШЕ; elif [ "$good" -le $((0 - thr)) ]; then k=bad; tt=ХУЖЕ; else k=warn; tt="БЕЗ ИЗМЕНЕНИЙ"; fi
+    [ "$k" = warn ] && k=info
+    mrow "${CMP_LBL[$i]}" "было ${pv} → стало ${nv} (${dl}%)" $k "$tt"
+  done
+  [ $cmp_n -eq 0 ] && emit "  ${D}в прошлом отчёте нет сопоставимых метрик (он создан старой версией)${R}"
+  mflush
+fi
 
 # ---------- главные проблемы ----------
 emit ""; emit "${B}  Главные проблемы${R}"
@@ -2116,13 +2707,20 @@ for lvl in 2 1; do
     [ "${F_SEV[$i]}" = "$lvl" ] || continue
     np=$((np + 1)); [ $np -gt 6 ] && continue
     emit "   $(sevchip "$lvl") ${B}$(seg_name "${F_SEG[$i]}")${R}  ${F_TXT[$i]}"
+    emit "        ${D}кто чинит: $(seg_owner "${F_SEG[$i]}")${R}"
   done
 done
 [ $np -gt 6 ] && emit "   ${D}… и ещё $((np - 6)): см. «Все наблюдения» выше и отчёт в файле${R}"
 if [ $np -eq 0 ]; then emit "   $(chip ok ОК) серьёзных проблем не найдено"; fi
 emit ""
-if [ "$SC_ALL" -ge 85 ] && [ $np -eq 0 ]; then emit "  ${BGRN}Вывод:${R} канал быстрый и ровный, признаков вмешательства по параметрам TLS не видно."
+if [ "$SC_ALL" -ge 85 ] && [ $np -eq 0 ]; then emit "  ${BGRN}Вывод:${R} канал быстрый и ровный, отличий от обычного сайта по проверенным признакам не видно."
 elif [ "$SC_ALL" -ge 65 ]; then emit "  ${BYLW}Вывод:${R} канал рабочий, но есть замечания (см. «Главные проблемы»)."
 else emit "  ${BRED}Вывод:${R} канал заметно ограничен, начинайте с первой проблемы в списке."; fi
 emit ""
+
+# ---------- машинная сводка в конец файла (для сравнения прогонов и для передачи разработчику) ----------
+rbkv version "$RB_VERSION"; rbkv time "$(date -u '+%F %T')"
+rbkv score_all "$SC_ALL"; rbkv score_speed "$SC_SPEED"; [ $STEALTH_KNOWN -eq 1 ] && rbkv score_stealth "$SC_STEALTH"
+for i in "${!CMP_KEYS[@]}"; do case "${CMP_KEYS[$i]}" in score_*) continue ;; esac; [ -n "${CMP_NOW[$i]}" ] && rbkv "${CMP_KEYS[$i]}" "${CMP_NOW[$i]}"; done
+rbkv profile "$ADAPT_CLASS"; rbkv chain_source "$CH_SRC"; rbkv backend_direct "${BK_STATE:-н/д}"
 finish_report
