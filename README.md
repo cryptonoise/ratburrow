@@ -30,7 +30,6 @@ curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/ma
 **macOS / Linux:**
 
 ```bash
-cd /
 curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/rbcheker.sh | sudo bash
 ```
 
