@@ -19,7 +19,7 @@ if [ ! -t 0 ] && [ -z "${RB_SELF:-}" ]; then
 fi
 [ -n "${RB_SELF:-}" ] && rm -f "$RB_SELF"
 
-RB_VERSION="3.0"
+RB_VERSION="3.1"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -77,7 +77,9 @@ chip() {
 }
 sevchip() { case $1 in 2) chip bad ПРОБЛЕМА ;; 1) chip warn ВНИМАНИЕ ;; *) chip ok ОК ;; esac; }
 # дополнение пробелами до ширины w по числу символов (printf %-Ns считает байты и сбивает кириллицу)
-padc() { local t="$1" w="$2" n=${#1}; if [ "$n" -lt "$w" ]; then printf '%s%*s' "$t" $((w - n)) ""; else printf '%s' "$t"; fi; }
+# длина в символах: считаются байты минус «хвостовые» байты UTF-8 (0x80–0xBF); ${#var} на macOS даёт байты и сбивает выравнивание кириллицы
+clen() { printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | wc -c | tr -d ' '; }
+padc() { local t="$1" w="$2" n; n=$(clen "$1"); if [ "$n" -lt "$w" ]; then printf '%s%*s' "$t" $((w - n)) ""; else printf '%s' "$t"; fi; }
 # подсказка и ввод при перенаправленном выводе: промпт идёт прямо в терминал
 ptty() { printf "$@" >&3; }
 
@@ -611,21 +613,22 @@ f_tls() {
 
 # ───────────────────────── SSH ─────────────────────────
 BKEY_NEW=0; HAVE_KEY=0; RELAY_OK=0; BACKEND_OK=0; BK_MODE=none; AGENT_OK=0; RKEY=""; BKEY=""
-RSSH=(); BSSH=(); PROXY_CMD=""
+RSSH=(); BSSH=(); PROXY_CMD=""; SSH_X=()
 ssh_arrays() {
   local common=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o "UserKnownHostsFile=$TMPD/kh" -o LogLevel=ERROR
     -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o Compression=no
+    -o ControlMaster=auto -o "ControlPath=$TMPD/cm-%C" -o ControlPersist=120
     -o Ciphers=aes128-gcm@openssh.com,aes128-ctr,chacha20-poly1305@openssh.com)
   RSSH=("${common[@]}" -i "$RKEY" -p "$RELAY_PORT")
   BSSH=("${common[@]}" -i "${BKEY:-$RKEY}" -p "$BACKEND_PORT")
-  PROXY_CMD="ssh ${RSSH[*]} -W %h:%p root@$RELAY_IP"
+  PROXY_CMD="ssh ${RSSH[*]} -o ControlMaster=no -o ControlPath=none -W %h:%p root@$RELAY_IP"
 }
-rs() { ssh "${RSSH[@]}" "root@$RELAY_IP" "$@"; }
-rsA() { ssh -A "${RSSH[@]}" "root@$RELAY_IP" "$@"; }
-bs_direct() { ssh "${BSSH[@]}" "root@$BACKEND_IP" "$@"; }
-bs_via() { ssh "${BSSH[@]}" -o "ProxyCommand=$PROXY_CMD" "root@$BACKEND_IP" "$@"; }
+rs() { ssh "${SSH_X[@]}" "${RSSH[@]}" "root@$RELAY_IP" "$@"; }
+rsA() { ssh -A "${SSH_X[@]}" "${RSSH[@]}" "root@$RELAY_IP" "$@"; }
+bs_direct() { ssh "${SSH_X[@]}" "${BSSH[@]}" "root@$BACKEND_IP" "$@"; }
+bs_via() { ssh "${SSH_X[@]}" "${BSSH[@]}" -o "ProxyCommand=$PROXY_CMD" "root@$BACKEND_IP" "$@"; }
 bs() { if [ "$BK_MODE" = direct ]; then bs_direct "$@"; else bs_via "$@"; fi; }
-bsA() { if [ "$BK_MODE" = direct ]; then ssh -A "${BSSH[@]}" "root@$BACKEND_IP" "$@"; else ssh -A "${BSSH[@]}" -o "ProxyCommand=$PROXY_CMD" "root@$BACKEND_IP" "$@"; fi; }
+bsA() { if [ "$BK_MODE" = direct ]; then ssh -A "${SSH_X[@]}" "${BSSH[@]}" "root@$BACKEND_IP" "$@"; else ssh -A "${SSH_X[@]}" "${BSSH[@]}" -o "ProxyCommand=$PROXY_CMD" "root@$BACKEND_IP" "$@"; fi; }
 ssh_try() { "$@" true </dev/null >/dev/null 2>"$TMPD/ssh.err"; }
 ssh_reason() {
   local e; e=$(tail -n 3 "$TMPD/ssh.err" 2>/dev/null | tr '\n' ' ')
@@ -727,6 +730,20 @@ if command -v ethtool >/dev/null 2>&1; then
   [ -n "$offv" ] && echo "оффлоады сетевой карты: $offv"
 fi
 echo "#KV offload=${offv}"
+if command -v fail2ban-client >/dev/null 2>&1; then
+  f2b=$(fail2ban-client status sshd 2>/dev/null)
+  fb=$(printf '%s\n' "$f2b" | sed -n 's/.*Banned IP list:[[:space:]]*//p')
+  fn=$(printf '%s\n' "$f2b" | sed -n 's/.*Currently banned:[[:space:]]*//p')
+  echo "fail2ban (sshd): сейчас забанено ${fn:-0}${fb:+: $fb}"
+  echo "#KV f2b_banned=${fb}"
+fi
+mx=$(sshd -T 2>/dev/null | sed -n 's/^maxstartups //p' | head -n1)
+[ -n "$mx" ] && echo "sshd MaxStartups: $mx"
+echo "#KV maxstartups=${mx}"
+sdrop=$(journalctl -u ssh -u sshd --since "-30 min" --no-pager 2>/dev/null | grep -ciE 'drop connection|maxstartups|banner exchange|Connection reset by|kex_exchange_identification')
+echo "sshd: записей о сброшенных или сорванных подключениях за 30 минут: ${sdrop:-0}"
+echo "#KV ssh_drops=${sdrop:-0}"
+echo "ufw (правила):"; ufw status 2>/dev/null | sed -n '1,14p' | sed 's/^/  /'
 echo "#KV ring_cur=${ringc}"
 echo "#KV ring_max=${ringm}"
 echo "#KV busy=$bzp"
@@ -797,7 +814,7 @@ D=$(get DOMAIN); BIP=$(get BACKEND_IP)
 xray=$(ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | head -n1)
 if [ -z "$D" ] || [ ! -x "$xray" ]; then echo "нет данных установки RatBurrow или Xray из 3x-ui: сквозной тест пропущен"; echo "#KV skipped=1"; exit 0; fi
 tmp=$(mktemp -d); PID=""; PID2=""
-trap '[ -n "$PID" ] && kill $PID 2>/dev/null; [ -n "$PID2" ] && kill $PID2 2>/dev/null; rm -rf "$tmp" /tmp/.rb-bench.pids' EXIT
+trap '[ -n "$PID" ] && kill $PID 2>/dev/null; [ -n "$PID2" ] && kill $PID2 2>/dev/null; rm -rf "$tmp"' EXIT
 python3 - "$D" "$tmp/c.json" "$tmp/c2.json" <<'PY' || { echo "не удалось прочитать инбаунд пользователей из базы 3x-ui"; echo "#KV skipped=1"; exit 0; }
 import json, sqlite3, sys
 domain, out, out2 = sys.argv[1:4]
@@ -991,6 +1008,7 @@ awk -v cores="$cores" -v hz="$hz" -v role="$role" -v phf="$ph" '
       US[k] = (v[k, 2] - v[k - 1, 2]) + (v[k, 3] - v[k - 1, 3]); SY[k] = v[k, 4] - v[k - 1, 4]
       SQ[k] = (v[k, 7] - v[k - 1, 7]) + (v[k, 8] - v[k - 1, 8]); ST[k] = v[k, 9] - v[k - 1, 9]
       X[k] = v[k, 10] - v[k - 1, 10]; G[k] = v[k, 11] - v[k - 1, 11]; C[k] = v[k, 12] - v[k - 1, 12]
+      if (C[k] < 0) { C[k] = 0; BAD[k] = 1 }   # процессы тестового клиента уже завершились: такие секунды не учитываем
       E[k] = (v[k, 1] + v[k - 1, 1]) / 2
       if ((T[k] - I[k]) * 100 / T[k] >= 90) hot++
     }
@@ -1013,10 +1031,10 @@ awk -v cores="$cores" -v hz="$hz" -v role="$role" -v phf="$ph" '
     while ((getline line < phf) > 0) { split(line, f, " "); if (f[1] != "P") continue; np++; PL[np] = f[2]; P0[np] = f[3]; P1[np] = f[4]; PM[np] = f[5] }
     if (np > 0) {
       for (q = 1; q <= np; q++) {
-        tt = 0; bb = 0; cc = 0; cnt = 0
-        for (k = 2; k <= n; k++) if (E[k] >= P0[q] + 0.5 && E[k] <= P1[q] - 0.3) { tt += T[k]; bb += T[k] - I[k]; cc += C[k]; cnt++ }
-        if (cnt < 2 || tt <= 0) continue
-        busy = bb * 100 / tt; cp = cc * 100 / (cnt * hz * cores); sv = busy - cp; if (sv < 1) sv = 1
+        tt = 0; bb = 0; cc = 0; cnt = 0; badw = 0
+        for (k = 2; k <= n; k++) if (E[k] >= P0[q] + 0.5 && E[k] <= P1[q] - 0.3) { if (BAD[k]) badw = 1; tt += T[k]; bb += T[k] - I[k]; cc += C[k]; cnt++ }
+        if (cnt < 2 || tt <= 0 || badw) continue
+        busy = bb * 100 / tt; cp = cc * 100 / (cnt * hz * cores); if (cp > busy) cp = busy; sv = busy - cp; if (sv < 1) sv = 1
         L = PL[q]; if (!(L in NC)) { NC[L] = 0; ORD[++nl] = L }
         NC[L]++; MB[L, NC[L]] = PM[q]; SV[L, NC[L]] = sv; CL[L, NC[L]] = cp; BU[L, NC[L]] = busy
         if (PM[q] > 1) CE[L, NC[L]] = PM[q] * 100 / sv; else CE[L, NC[L]] = 0
@@ -1031,7 +1049,7 @@ awk -v cores="$cores" -v hz="$hz" -v role="$role" -v phf="$ph" '
       }
     }
   }' $f.log
-rm -f $f.log $f.pid $f.sh /tmp/.rb-phase.log
+rm -f $f.log $f.pid $f.sh /tmp/.rb-phase.log /tmp/.rb-bench.pids
 EOS
 
 IFS= read -r -d '' R_SEG <<'EOS'
@@ -1074,6 +1092,7 @@ hs_measure() {
   printf '%s\n' $out | sort -n | sed -n 2p
 }
 xfer() {
+  if [ "${3:-1}" -gt 1 ]; then SSH_X=(-o ControlPath=none -o ControlMaster=no); else SSH_X=(); fi
   local p=$1 dir=$2 n=$3 mb=$4 hs=$5 i t0 t1 pids="" pfx="$TMPD/xf.$RANDOM"
   t0=$(now_ms)
   for ((i = 1; i <= n; i++)); do
@@ -1139,6 +1158,11 @@ speed_path() {
     r=$(xfer_fit "$p" "$dir" 1 "$mb" "$hs"); mbps=${r%% *}; sz=$(awk -v b="$(echo "$r" | awk '{print $2}')" 'BEGIN { printf "%.0f", b / 1048576 }')
     XF_TL=""
     [ -n "$pingto" ] && wait "$lp" 2>/dev/null
+    if ! awk -v m="${mbps:-0}" -v z="${sz:-0}" 'BEGIN { exit !(m + 0 > 0 && z + 0 > 0) }'; then
+      printf '  %s %s\n' "$(padc "$([ $dir = down ] && echo 'скачивание, 1 поток' || echo 'загрузка, 1 поток')" 34)" "не удалось: обрыв SSH-соединения или нет данных (замер не учитывается)"
+      echo "speed_path $tag $dir: обрыв замера" >>"$TMPD/chk.fail"
+      continue
+    fi
     res_put "$tag" "$([ $dir = down ] && echo D1 || echo U1)" "$mbps"
     printf '  %s %8s Мбит/с   (%s МБ, %s с)\n' "$(padc "$([ $dir = down ] && echo 'скачивание, 1 поток' || echo 'загрузка, 1 поток')" 34)" "$mbps" "$sz" "$(echo "$r" | awk '{print $3}')"
     if [ -s "$TMPD/tl.$tag.$dir" ]; then
@@ -1204,7 +1228,7 @@ seg_scale() {
 # Подробный клиентский end-to-end набор по текущему системному маршруту.
 f_client_deep() {
   local expected="$1" relay="$2" domain="$3" long_mb="$4" streams="$5"
-  local ip4 ip6 sysdns extdns doh dohstatus tlsout v bytes n r tmpd tcpdns
+  local ip4 ip6 sysdns extdns doh dohstatus tlsout v bytes n r tcpdns thr_slow=0 tt
   echo "— внешний IPv4 и проверка маршрута"
   ip4=$(curl -4 -sS -m 12 https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
   echo "IPv4 выхода: ${ip4:-нет ответа}"
@@ -1218,15 +1242,25 @@ f_client_deep() {
   if [ -n "$domain" ] && have dig; then
     sysdns=$(dig +time=2 +tries=1 +short A "$domain" 2>/dev/null | sort -u | tr '\n' ',')
     extdns=$(dig @1.1.1.1 +time=2 +tries=1 +short A "$domain" 2>/dev/null | sort -u | tr '\n' ',')
+    sysdns=${sysdns%,}; extdns=${extdns%,}; tcpdns=${tcpdns%,}
     echo "DNS системы: ${sysdns:-нет ответа}; DNS 1.1.1.1: ${extdns:-нет ответа}"
     tcpdns=$(dig @1.1.1.1 +tcp +time=3 +tries=1 +short A "$domain" 2>/dev/null | sort -u | tr '\n' ',')
+    tcpdns=${tcpdns%,}
     echo "DNS 1.1.1.1 TCP: ${tcpdns:-нет ответа}"
     if [ -n "$sysdns" ] && [ -n "$extdns" ] && [ "$sysdns" != "$extdns" ]; then echo "DNS-ответы различаются; возможны CDN или политика резолвера, это не доказательство подмены."; fi
   elif [ -n "$domain" ]; then echo "dig отсутствует: подробное сравнение DNS пропущено."; fi
   if [ -n "$domain" ]; then
-    doh=$(curl -4 -sS -m 12 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$domain&type=A" 2>/dev/null)
-    dohstatus=$(printf '%s' "$doh" | sed -n 's/.*"Status"[ ]*:[ ]*\\([0-9][0-9]*\\).*/\\1/p')
-    echo "DNS-over-HTTPS Cloudflare: ${dohstatus:-нет ответа}"
+    local dn dok=0 dtot=0 dfail=""
+    for dn in "cloudflare-dns.com|https://cloudflare-dns.com/dns-query" "dns.google|https://dns.google/resolve" "dns.quad9.net|https://dns.quad9.net:5053/dns-query"; do
+      dtot=$((dtot + 1))
+      doh=$(curl -4 -sS -m 10 -H 'accept: application/dns-json' "${dn#*|}?name=$domain&type=A" 2>/dev/null | tr -d '\000')
+      dohstatus=$(printf '%s' "$doh" | sed -n 's/.*"Status"[ ]*:[ ]*\([0-9][0-9]*\).*/\1/p')
+      if [ -n "$dohstatus" ]; then dok=$((dok + 1)); echo "DNS-over-HTTPS ${dn%%|*}: Status $dohstatus"; else dfail="$dfail ${dn%%|*}"; echo "DNS-over-HTTPS ${dn%%|*}: нет ответа"; fi
+    done
+    # Cloudflare по адресу без имени (SNI): отличает фильтр по имени от фильтра по адресу
+    doh=$(curl -4 -sS -m 10 -k -H 'accept: application/dns-json' "https://1.1.1.1/dns-query?name=$domain&type=A" 2>/dev/null | tr -d '\000')
+    if printf '%s' "$doh" | grep -q '"Status"'; then echo "DNS-over-HTTPS Cloudflare по адресу 1.1.1.1 без SNI: ответ получен"; echo "#KV doh_ip_ok=1"; else echo "DNS-over-HTTPS Cloudflare по адресу 1.1.1.1 без SNI: нет ответа"; echo "#KV doh_ip_ok=0"; fi
+    echo "#KV doh_ok=$dok"; echo "#KV doh_total=$dtot"; echo "#KV doh_fail=${dfail# }"
   fi
   echo "— TLS и протоколы"
   if [ -n "$domain" ] && have openssl; then
@@ -1247,13 +1281,17 @@ f_client_deep() {
   for bytes in 8192 16384 32768 65536 262144 1048576; do
     r=$(curl -4 -sS -o /dev/null -m 25 -w '%{http_code} %{size_download} %{time_total} %{speed_download}' "https://speed.cloudflare.com/__down?bytes=$bytes" 2>&1)
     echo "download bytes=$bytes: ${r:-нет ответа}"
+    tt=$(printf '%s' "$r" | awk '{ print $3 }'); awk -v t="${tt:-0}" 'BEGIN { exit !(t + 0 >= 1) }' && thr_slow=$((thr_slow + 1))
     if [ "$bytes" = 16384 ] || [ "$bytes" = 32768 ]; then r=$(curl -4 -sS -o /dev/null -m 25 -w '%{http_code} %{size_download} %{time_total} %{speed_download}' "https://speed.cloudflare.com/__down?bytes=$bytes" 2>&1); echo "download repeat bytes=$bytes: ${r:-нет ответа}"; fi
   done
   for bytes in 8192 16384 32768 65536 262144 1048576; do
     r=$(head -c "$bytes" /dev/zero 2>/dev/null | curl -4 -sS -o /dev/null -m 25 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} %{size_upload} %{time_total} %{speed_upload}' https://speed.cloudflare.com/__up 2>&1)
     echo "upload bytes=$bytes: ${r:-нет ответа}"
+    tt=$(printf '%s' "$r" | awk '{ print $3 }'); awk -v t="${tt:-0}" 'BEGIN { exit !(t + 0 >= 1) }' && thr_slow=$((thr_slow + 1))
     if [ "$bytes" = 16384 ] || [ "$bytes" = 32768 ]; then r=$(head -c "$bytes" /dev/zero 2>/dev/null | curl -4 -sS -o /dev/null -m 25 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} %{size_upload} %{time_total} %{speed_upload}' https://speed.cloudflare.com/__up 2>&1); echo "upload repeat bytes=$bytes: ${r:-нет ответа}"; fi
   done
+  echo "запросов с временем ≥1 с в пороговом тесте: $thr_slow из 12 (одиночный выброс около 2 с похож на потерянный SYN)"
+  echo "#KV thr_slow=$thr_slow"
   echo "— повтор крупных передач: 3×1 МБ вниз и 3×1 МБ вверх, ошибки считаются (одиночный сбой TLS отличить от закономерного можно только повтором)"
   local rep_ok rep_bad rep_msg
   for dirn in down up; do
@@ -1271,12 +1309,14 @@ f_client_deep() {
   for n in 1 2 3; do r=$(curl -4 -sS -o /dev/null -m 75 -w '%{http_code} %{size_download} %{time_total} %{speed_download}' "https://speed.cloudflare.com/__down?bytes=$((long_mb * 1048576))" 2>&1); echo "long download $n/3: ${r:-нет ответа}"; done
   r=$(head -c 8388608 /dev/zero 2>/dev/null | curl -4 -sS -o /dev/null -m 75 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} sent=%{size_upload} time=%{time_total} speed=%{speed_upload}' https://speed.cloudflare.com/__up 2>&1)
   echo "upload 8 MB: ${r:-нет ответа}"
-  echo "— параллельное скачивание ($streams поток(а/ов), по 16 МБ)"
-  tmpd=$(mktemp -d "${TMPDIR:-/tmp}/rbdeep.XXXXXX" 2>/dev/null || mktemp -d); n=1; pids=""
-  while [ "$n" -le "$streams" ]; do ( curl -4 -sS -o /dev/null -m 45 -w '%{http_code} %{speed_download}\n' "https://speed.cloudflare.com/__down?bytes=16777216" >"$tmpd/$n" 2>/dev/null ) & pids="$pids $!"; n=$((n + 1)); done
-  wait $pids
-  awk '{ n++; if ($1 == 200) { s += $2; ok++ } else { bad = bad " " $1 } } END { if (!n) print "Параллельное скачивание: нет результатов"; else if (ok == n) printf "Суммарная скорость: %.1f Мбит/с по %d потокам\n", s * 8 / 1000000, n; else printf "Параллельное скачивание: успешно %d из %d потоков (коды HTTP:%s), суммарно %.1f Мбит/с; сервис мог ограничить частые запросы\n", ok + 0, n, bad, s * 8 / 1000000 }' "$tmpd"/* 2>/dev/null
-  rm -rf "$tmpd"
+  echo "— серия из 6 загрузок по 20 МБ подряд напрямую в Cloudflare (спад скорости к концу серии означает ограничение у провайдера клиента, а не у relay)"
+  local ser="" sp
+  for n in 1 2 3 4 5 6; do
+    sp=$(head -c 20971520 /dev/zero 2>/dev/null | curl -4 -sS -o /dev/null -m 60 -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} %{speed_upload}' https://speed.cloudflare.com/__up 2>/dev/null)
+    [ "${sp%% *}" = 200 ] && ser="$ser $(awk -v b="${sp#* }" 'BEGIN { printf "%.0f", b * 8 / 1000000 }')"
+  done
+  echo "скорость загрузки по порядку, Мбит/с:${ser:- нет данных}"
+  echo "#KV dir_up_series=${ser# }"
 }
 
 # Проверка поведения relay на «чужие» запросы: что увидит сканер или случайный посетитель. Всё, кроме секретного пути, должно выглядеть как обычный сайт.
@@ -1406,6 +1446,7 @@ PY
   echo "#KV cc_exit_ip=${ip}"; echo "#KV cc_lat=${lat}"; echo "#KV cc_code=${code}"
   [ -n "$d" ] && echo "#KV cc_down1=$(mbq "$d")"
   [ -n "$u" ] && echo "#KV cc_up1=$(mbq "$u")"
+  [ -s "$tmp/up" ] && echo "#KV cc_up1_min=$(sort -n "$tmp/up" | head -n1 | awk '{ printf "%.1f", $1 * 8 / 1000000 }')" && echo "#KV cc_up1_max=$(sort -n "$tmp/up" | tail -n1 | awk '{ printf "%.1f", $1 * 8 / 1000000 }')"
   [ -n "$sN" ] && echo "#KV cc_downN=$(mbq "$sN")"
   [ -n "$uN" ] && echo "#KV cc_upN=$(mbq "$uN")"
   cc_done
@@ -1435,6 +1476,58 @@ f_backend_direct() {
     echo "— трасса TCP на порт $p (где обрывается именно TCP; сравните с маршрутом ICMP)"
     mtr -rwn -T -P "$p" -c 12 "$ip" 2>&1 | tr -d '\000' >"${TMPD:-/tmp}/bk_tcpmtr.out"
     tail -n 12 "${TMPD:-/tmp}/bk_tcpmtr.out"
+    echo "— контроль: та же трасса TCP до relay:443 (адрес, который заведомо проходит) и до backend:443"
+    mtr -rwn -T -P 443 -c 8 "$RELAY_IP" 2>&1 | tr -d '\000' >"${TMPD:-/tmp}/bk_ctl_relay.out"
+    mtr -rwn -T -P 443 -c 8 "$ip" 2>&1 | tr -d '\000' >"${TMPD:-/tmp}/bk_ctl_bk443.out"
+    local lh f hh
+    lh() { awk '/\|--/ { h = $1; sub(/\.\|--.*/, "", h); if ($2 != "???") { lh = h; la = $2 } } END { printf "%s %s", lh + 0, la }' "$1"; }
+    echo "TCP-трасса до backend:$p — последний ответивший хоп: $(lh "${TMPD:-/tmp}/bk_tcpmtr.out")"
+    echo "TCP-трасса до backend:443 — последний ответивший хоп: $(lh "${TMPD:-/tmp}/bk_ctl_bk443.out")"
+    echo "TCP-трасса до relay:443 (контроль) — последний ответивший хоп: $(lh "${TMPD:-/tmp}/bk_ctl_relay.out")"
+    echo "#KV tr_bk_hop=$(lh "${TMPD:-/tmp}/bk_tcpmtr.out" | cut -d' ' -f1)"
+    echo "#KV tr_bk443_hop=$(lh "${TMPD:-/tmp}/bk_ctl_bk443.out" | cut -d' ' -f1)"
+    echo "#KV tr_relay_hop=$(lh "${TMPD:-/tmp}/bk_ctl_relay.out" | cut -d' ' -f1)"
+  fi
+}
+
+# Внешняя проверка: открыт ли порт BACKEND с разных точек мира (check-host.net). Нужна только по согласию: на сервис передаётся IP BACKEND.
+f_ext_check() {
+  local ip=$1 port=$2 req id res
+  have python3 || { echo "нужен python3: внешняя проверка пропущена"; echo "#KV ext_skipped=1"; return 0; }
+  req=$(curl -sS -m 20 -H 'Accept: application/json' "https://check-host.net/check-tcp?host=$ip:$port&max_nodes=20" 2>/dev/null)
+  id=$(printf '%s' "$req" | python3 -c 'import sys, json
+try: print(json.load(sys.stdin).get("request_id", ""))
+except Exception: print("")' 2>/dev/null)
+  [ -n "$id" ] || { echo "check-host.net не принял запрос"; echo "#KV ext_skipped=1"; return 0; }
+  echo "запрос принят, ждём ответов от узлов (10 с)"
+  sleep 10
+  res=$(curl -sS -m 20 -H 'Accept: application/json' "https://check-host.net/check-result/$id" 2>/dev/null)
+  printf '%s' "$res" | python3 -c 'import sys, json
+try: d = json.load(sys.stdin)
+except Exception:
+    print("ответ check-host.net не разобран"); print("#KV ext_skipped=1"); sys.exit(0)
+ru = [0, 0]; wd = [0, 0]; okn = []; badn = []
+for node, v in d.items():
+    if v is None: continue
+    if v and isinstance(v[0], list): v = v[0]
+    ok = bool(v) and isinstance(v[0], dict) and "time" in v[0]
+    g = ru if node.startswith("ru") else wd
+    g[1] += 1
+    if ok: g[0] += 1; okn.append(node.split(".")[0])
+    else: badn.append(node.split(".")[0])
+print("из России: порт открыт на %d из %d узлов; из других стран: на %d из %d узлов" % (ru[0], ru[1], wd[0], wd[1]))
+if badn: print("не подключились узлы: " + ", ".join(sorted(badn)))
+print("#KV ext_ru_ok=%d\n#KV ext_ru_n=%d\n#KV ext_w_ok=%d\n#KV ext_w_n=%d" % (ru[0], ru[1], wd[0], wd[1]))'
+}
+
+# запрос согласия на внешнюю проверку
+ask_ext() {
+  EXT_CHECK="${RB_EXT_CHECK:-}"
+  if [ -z "$EXT_CHECK" ] && [ -n "$BACKEND_IP" ]; then
+    local ans
+    printf '  %sВнешняя проверка доступности BACKEND с разных точек (check-host.net)%s %s(передаётся IP BACKEND; Enter — нет, y — да)%s: ' "$B" "$R" "$D" "$R"
+    IFS= read -r ans </dev/tty || ans=""
+    case "$ans" in y | Y | д | Д) EXT_CHECK=1 ;; *) EXT_CHECK=0 ;; esac
   fi
 }
 
@@ -1537,6 +1630,7 @@ have ping || { echo "ping не найден: продолжать нельзя";
 have ssh || { [ $HAVE_KEY -eq 1 ] && warnm "ssh не найден: проверка серверов изнутри невозможна" && HAVE_KEY=0; }
 
 ask_link
+ask_ext
 
 # ───────────────────────── 1. параметры и доступ ─────────────────────────
 report_start
@@ -1562,7 +1656,7 @@ if [ $HAVE_KEY -eq 1 ]; then
     fi
     if [ $BACKEND_OK -eq 1 ]; then
       if [ "$BK_MODE" = direct ]; then okm "SSH root@$BACKEND_IP:$BACKEND_PORT: доступ напрямую"
-      else okm "SSH root@$BACKEND_IP:$BACKEND_PORT: доступ только через relay (прямой путь закрыт файрволом)"; fi
+      else okm "SSH root@$BACKEND_IP:$BACKEND_PORT: прямой SSH с клиента не проходит, доступ через relay (причина разбирается в разделе «Клиент → BACKEND напрямую»)"; fi
     else failm "SSH backend: $(ssh_reason)"; fi
   fi
   if [ $RELAY_OK -eq 1 ] || [ $BACKEND_OK -eq 1 ]; then
@@ -1712,7 +1806,7 @@ if have curl; then
     sv=0; if [ "$tn" -gt 0 ]; then pf=$(awk -v f="$tfail" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / n }'); sv=$(tcp_sev "$pf"); fi
     ps=$(awk -v f="$tslow" -v n="$tn" 'BEGIN { printf "%.1f", f * 100 / (n ? n : 1) }')
     if [ "$id" = backendssh ] && [ "$BK_MODE" = via ]; then
-      emit "  ${B}▸${R} ${lbl}: $(chip info "ОЖИДАЕМО ЗАКРЫТ") прямой SSH на BACKEND закрыт; доступ проверен через RELAY, отказ не является потерей на пути клиента."
+      emit "  ${B}▸${R} ${lbl}: $(chip info "ПРЯМОЙ ПУТЬ НЕ ПРОХОДИТ") прямое TCP-подключение с клиента к BACKEND не проходит; доступ проверен через RELAY. Причина (firewall BACKEND или блокировка на пути) определена в разделе «Клиент → BACKEND напрямую»."
     else
       c=$(sevcol "$sv"); emit "  ${B}▸${R} ${lbl}: отказов ${c}${pf:-0}%${R}, потерянных SYN (оценка по повторам) ${ps}%"
     fi
@@ -1790,8 +1884,12 @@ if [ -n "$BACKEND_IP" ]; then
     par_start synw "rx bs R_SYNWATCH \"$PUB_IP\" 45"
     SYN_CAP=1; sleep 3
   fi
-  run "Пробы клиента → BACKEND: ICMP, TCP на порты ${BACKEND_PORT}, 443, 80, 22, 8443 и трасса TCP" "f_backend_direct \"$BACKEND_IP\" \"$BACKEND_PORT 443 80 22 8443\"" "ping и curl telnet:// к $BACKEND_IP, mtr -T" '^(—|потери ICMP|порт |#)'
+  run "Пробы клиента → BACKEND: ICMP, TCP на порты ${BACKEND_PORT}, 443, 80, 22, 8443 и трасса TCP" "f_backend_direct \"$BACKEND_IP\" \"$BACKEND_PORT 443 80 22 8443\"" "ping и curl telnet:// к $BACKEND_IP, mtr -T" '^(—|потери ICMP|порт |TCP-трасса|#)'
   cp "$RT_OUT" "$TMPD/bk_direct.out" 2>/dev/null
+  if [ "${EXT_CHECK:-0}" = 1 ]; then
+    run "Внешняя проверка порта ${BACKEND_PORT} BACKEND (check-host.net)" "f_ext_check \"$BACKEND_IP\" \"$BACKEND_PORT\"" "check-host.net: check-tcp $BACKEND_IP:$BACKEND_PORT" '.'
+    cp "$RT_OUT" "$TMPD/ext.out" 2>/dev/null
+  fi
   if [ $SYN_CAP -eq 1 ]; then
     par_wait "захват пакетов на BACKEND (идёт до 45 с)"
     par_show synw "Захват пакетов на BACKEND от ${PUB_IP}" "python3 AF_PACKET на BACKEND: SYN, ICMP и ответы" '^(за |ответов|захват|на сервере)'
@@ -1825,8 +1923,8 @@ if [ $RELAY_OK -eq 1 ] || [ $BACKEND_OK -eq 1 ]; then
   [ $RELAY_OK -eq 1 ] && par_start surv_relay "rx rs R_SURVEY relay"
   [ $BACKEND_OK -eq 1 ] && par_start surv_backend "rx bs R_SURVEY backend"
   par_wait "Сбор сведений с серверов"
-  [ $RELAY_OK -eq 1 ] && par_show surv_relay "RELAY ($RELAY_IP): ресурсы, сеть, службы" "ssh root@relay (скрипт сбора сведений)" '^(ОС|ядро|аптайм|нагрузка|CPU|память|Mem|Swap|swap|кольцо|оффлоады|qdisc|net\.ipv4\.tcp_congestion|net\.core\.default_qdisc|TCP|Xray|3x-ui|nginx|chain|туннель|мост|сертификат|▲)'
-  [ $BACKEND_OK -eq 1 ] && par_show surv_backend "BACKEND ($BACKEND_IP): ресурсы, сеть, службы" "ssh root@backend (скрипт сбора сведений)" '^(ОС|ядро|аптайм|нагрузка|CPU|память|Mem|Swap|swap|кольцо|оффлоады|qdisc|net\.ipv4\.tcp_congestion|net\.core\.default_qdisc|TCP|Xray|chain|туннель|мост|▲)'
+  [ $RELAY_OK -eq 1 ] && par_show surv_relay "RELAY ($RELAY_IP): ресурсы, сеть, службы" "ssh root@relay (скрипт сбора сведений)" '^(ОС|ядро|аптайм|нагрузка|CPU|память|Mem|Swap|swap|кольцо|оффлоады|fail2ban|sshd|ufw|qdisc|net\.ipv4\.tcp_congestion|net\.core\.default_qdisc|TCP|Xray|3x-ui|nginx|chain|туннель|мост|сертификат|▲)'
+  [ $BACKEND_OK -eq 1 ] && par_show surv_backend "BACKEND ($BACKEND_IP): ресурсы, сеть, службы" "ssh root@backend (скрипт сбора сведений)" '^(ОС|ядро|аптайм|нагрузка|CPU|память|Mem|Swap|swap|кольцо|оффлоады|fail2ban|sshd|ufw|qdisc|net\.ipv4\.tcp_congestion|net\.core\.default_qdisc|TCP|Xray|chain|туннель|мост|▲)'
 
   section "Серверы: сеть изнутри цепочки (ICMP и маршруты с самих серверов)"
   note "Показывает путь relay ↔ backend в обе стороны, возвратный путь до клиента и выход серверов в интернет."
@@ -1933,6 +2031,7 @@ for h in relay backend; do
   a="$TMPD/snap.$h.0"; b="$TMPD/snap.$h.1"
   o=$(rdelta "$a" "$b" tcp_out); r=$(rdelta "$a" "$b" tcp_retr)
   setv "SV_${h}_pct" "$(awk -v r="$r" -v o="$o" 'BEGIN { if (o > 0) printf "%.2f", r * 100 / o; else print "0.00" }')"
+  setv "SV_${h}_out" "$o"
   ct=$(rdelta "$a" "$b" cpu_total); sl=$(rdelta "$a" "$b" cpu_steal)
   setv "SV_${h}_steal" "$(awk -v r="$sl" -v o="$ct" 'BEGIN { if (o > 0) printf "%.1f", r * 100 / o; else print "0.0" }')"
   setv "SV_${h}_nic" "$(( $(rdelta "$a" "$b" rx_errors) + $(rdelta "$a" "$b" rx_dropped) + $(rdelta "$a" "$b" tx_errors) + $(rdelta "$a" "$b" tx_dropped) ))"
@@ -2202,7 +2301,7 @@ analyze() {
     if [ "$cc" = bbr ] && [ -n "${qd// /}" ]; then
       case " $qd " in *" fq "*) : ;; *) fnd 1 $seg "$HN: BBR включён, но на сетевом интерфейсе работает qdisc «${qd% }», а не fq: pacing BBR может работать не оптимально. Проверьте фактический qdisc и настройки сетевого стека; скрипт не может подтвердить, какая версия установщика применяла настройки." ;; esac
     fi
-    if [ -n "$rc" ] && [ -n "$rmx" ] && [ "$rmx" -gt "$rc" ] && [ "$(gv "SV_${h}_nic" 0)" -gt 0 ]; then fnd 1 $seg "$HN: кольцо приёма сетевой карты ${rc} при максимуме ${rmx}, а за тест были ошибки/потери интерфейса: можно проверить возможность увеличения кольца (ethtool -G); само по себе меньшее кольцо не доказывает причину потерь."; fi
+    if [ -n "$rc" ] && [ -n "$rmx" ] && [ "$rmx" -gt "$rc" ] && [ "$(awk -v n="$(gv "SV_${h}_nic" 0)" -v p="$(gv "SV_${h}_out" 0)" 'BEGIN { if (p > 0) printf "%.0f", n * 1000000 / p; else print 0 }')" -ge 200 ]; then fnd 1 $seg "$HN: кольцо приёма сетевой карты ${rc} при максимуме ${rmx}, а за тест были ошибки/потери интерфейса: можно проверить возможность увеличения кольца (ethtool -G); само по себе меньшее кольцо не доказывает причину потерь."; fi
     if [ -n "$cc" ] && [ "$cc" != bbr ]; then fnd 1 $seg "$HN: алгоритм перегрузки TCP «$cc», а не bbr: на каналах с потерями скорость заметно ниже."; fi
     if [ -n "$svc" ]; then fnd 2 $seg "$HN: не работают службы: ${svc}."; fi
     if [ -n "$fl" ] && [ "$fl" -gt 0 ] && [ -n "$fr" ]; then
@@ -2219,7 +2318,11 @@ analyze() {
       elif fgt "$rp" 2; then fnd 1 $seg "$HN: за время теста повторно передано ${rp}% TCP-сегментов (в счётчик попали и наши замеры скорости)."; fi
     fi
     local nic mem lis; nic=$(gv "SV_${h}_nic" 0); mem=$(gv "SV_${h}_mem" 0); lis=$(gv "SV_${h}_listen" 0)
-    [ "${nic:-0}" -gt 0 ] && fnd 1 $seg "$HN: счётчики сетевой карты выросли на $nic (ошибки и потери в драйвере или очереди)."
+    if [ "${nic:-0}" -gt 0 ]; then
+      local nout nppm; nout=$(gv "SV_${h}_out" 0); nppm=$(awk -v n="$nic" -v p="$nout" 'BEGIN { if (p > 0) printf "%.0f", n * 1000000 / p; else print 999999 }')
+      if [ "$nppm" -ge 200 ]; then fnd 1 $seg "$HN: счётчики сетевой карты выросли на $nic (≈${nppm} на миллион пакетов): ошибки и потери в драйвере или очереди."
+      else fnd 0 $seg "$HN: счётчики сетевой карты выросли на $nic при $nout исходящих сегментах (≈${nppm} на миллион): единичные, это норма."; fi
+    fi
     [ "${mem:-0}" -gt 0 ] && fnd 1 $seg "$HN: давление памяти TCP ($mem событий): ядро режет окна из-за нехватки памяти сокетов."
     [ "${lis:-0}" -gt 0 ] && fnd 1 $seg "$HN: переполнение очереди приёма соединений ($lis событий): сервер не успевает принимать."
   done
@@ -2256,7 +2359,8 @@ analyze() {
     local dn_d dn_u raw_up
     dn_d=$(kvn "$TMPD/bench.out" dn_down1); dn_u=$(kvn "$TMPD/bench.out" dn_up1); raw_up=$(res_get r2b SC1); [ -z "$raw_up" ] && raw_up=$(res_get r2b S)
     if [ -n "$cd1" ] && [ -n "$cu1" ] && awk -v d="$cd1" -v u="$cu1" 'BEGIN { exit !(d > 20 && u < d * 0.4) }'; then
-      fnd 1 chain "Загрузка через цепочку (${cu1} Мбит/с) в $(fdiv "$cd1" "$cu1") раза ниже скачивания (${cd1})."
+      local sevx=1; [ -n "$(kvget "$TMPD/cc.out" cc_up1)" ] && sevx=0
+      fnd $sevx chain "Тест на relay (RELAY → BACKEND → интернет): загрузка ${cu1} Мбит/с в $(fdiv "$cd1" "$cu1") раза ниже скачивания (${cd1}).${sevx:+}$([ $sevx = 0 ] && echo " Для пользователей важнее замер по настоящему клиентскому пути (раздел выше), он учтён в оценке.")"
       if [ -n "$dn_u" ]; then
         local pw pn; pw=$(kvn "$TMPD/bench.out" pair_win); pn=$(kvn "$TMPD/bench.out" pair_n)
         if [ -n "$pn" ] && [ "$pn" -ge 2 ] && [ "${pw:-0}" -ge $(( (pn * 2 + 2) / 3 )) ] && awk -v a="$dn_u" -v b="$cu1" 'BEGIN { exit !(a > b * 1.5 && a - b > 10) }'; then
@@ -2408,6 +2512,65 @@ analyze() {
   local tpv tpn tpo
   tpv="${TP_relayssh:-}"
   if [ -n "$tpv" ]; then read -r tpn tpo _ <<<"$tpv"; [ "${tpo:-0}" -gt 0 ] && fnd 0 rhost "SSH на RELAY (порт ${RELAY_PORT}) открыт из интернета: сканер увидит OpenSSH. Для обычного сервера это нормально; доступ можно ограничить списком адресов, если ваш IP постоянен."; fi
+  # ---- падение скорости загрузки у провайдера клиента (шейпер) ----
+  local ccu_min ccu_max ccu1 ccuN sers sf sl
+  ccu_min=$(kvn "$TMPD/cc.out" cc_up1_min); ccu_max=$(kvn "$TMPD/cc.out" cc_up1_max); ccu1=$(kvn "$TMPD/cc.out" cc_up1); ccuN=$(kvn "$TMPD/cc.out" cc_upN)
+  if [ -n "$ccu1" ] && [ -n "$ccuN" ] && awk -v a="$ccuN" -v b="$ccu1" 'BEGIN { exit !(b > 20 && a < b * 0.7) }'; then
+    fnd 1 client "Параллельная загрузка по настоящему пути слабее одиночной: ${ADAPT_STREAMS} потока дают ${ccuN} Мбит/с, один — ${ccu1}. Суммарная скорость не растёт с числом потоков: так выглядит ограничение исходящей скорости (шейпер) у провайдера клиента."
+  fi
+  if [ -n "$ccu_min" ] && [ -n "$ccu_max" ] && awk -v a="$ccu_min" -v b="$ccu_max" 'BEGIN { exit !(a > 0 && b > a * 2) }'; then
+    fnd 1 client "Одиночные загрузки по настоящему пути заметно разнятся от замера к замеру (${ccu_min} – ${ccu_max} Мбит/с): после нескольких быстрых загрузок подряд скорость падает до полки. Это похоже на ограничение исходящей скорости с «запасом» на начало (шейпер у провайдера клиента)."
+  fi
+  sers=$(kvget "$TMPD/client.deep.out" dir_up_series)
+  if [ -n "$sers" ] && [ "$(printf '%s\n' $sers | wc -l | tr -d ' ')" -ge 4 ]; then
+    sf=$(printf '%s\n' $sers | head -n2 | awk '{ s += $1 } END { printf "%.0f", s / NR }'); sl=$(printf '%s\n' $sers | tail -n2 | awk '{ s += $1 } END { printf "%.0f", s / NR }')
+    if awk -v a="$sf" -v b="$sl" 'BEGIN { exit !(b > 0 && a > b * 1.6) }'; then
+      fnd 1 client "Серия загрузок напрямую в Cloudflare (без VPN и relay) падает с ${sf} до ${sl} Мбит/с: ограничение исходящей скорости у провайдера клиента, а не у relay."
+    else fnd 0 client "Серия из загрузок напрямую в Cloudflare держится ровно (${sers} Мбит/с): шейпера исходящей скорости на прямом канале не видно."; fi
+  fi
+  # ---- DNS-over-HTTPS ----
+  local dok dtot dfl dipo
+  dok=$(kvn "$TMPD/client.deep.out" doh_ok); dtot=$(kvn "$TMPD/client.deep.out" doh_total); dfl=$(kvget "$TMPD/client.deep.out" doh_fail); dipo=$(kvget "$TMPD/client.deep.out" doh_ip_ok)
+  if [ -n "$dtot" ] && [ "${dok:-0}" -eq 0 ]; then fnd 1 client "DNS-over-HTTPS не отвечает ни на одном из ${dtot} серверов: шифрованный DNS на этом канале блокируется или режется."
+  elif [ -n "$dtot" ] && [ -n "$dfl" ]; then fnd 0 client "DNS-over-HTTPS: не отвечают ${dfl}, остальные работают$([ "$dipo" = 1 ] && echo '; тот же Cloudflare по адресу без имени отвечает, значит режется по имени (SNI), а не по адресу')$([ "$dipo" = 0 ] && echo '; Cloudflare по адресу без имени тоже не отвечает, значит блокируется адрес'). На обычную работу цепочки это не влияет."; fi
+  # ---- потерянные первые пакеты соединений ----
+  local thr; thr=$(kvn "$TMPD/client.deep.out" thr_slow)
+  if [ -n "$thr" ]; then
+    if [ "$thr" -ge 3 ]; then fnd 1 client "В пороговом тесте ${thr} из 12 запросов заняли ≥1 с (обычно 0.1–0.3 с): на пути теряются первые пакеты соединений (SYN) или канал рывками."
+    elif [ "$thr" -ge 1 ]; then fnd 0 client "В пороговом тесте ${thr} из 12 запросов заняли ≥1 с: единичный выброс, похожий на потерянный SYN; не повторяется — не считается."; fi
+  fi
+  # ---- нестабильность SSH до серверов, fail2ban ----
+  local sshbad f2b fn_bk
+  sshbad=$(cat "$TMPD"/par.* "$TMPD"/out.[0-9]* 2>/dev/null | grep -ciE 'banner exchange|Connection timed out|Connection reset by|kex_exchange_identification|Connection refused')
+  if [ "${sshbad:-0}" -gt 0 ]; then
+    fnd 1 bhost "SSH к серверам в этом прогоне срывался ${sshbad} раз (таймаут до приветствия, сброс или отказ): данные по BACKEND неполные. Причины: ограничение MaxStartups, fail2ban, лимит новых соединений у хостера или блокировка. Журналы и забаненные адреса смотрите в сборе по серверу (fail2ban, sshd, ufw)."
+  fi
+  f2b=$(kvget "$TMPD/par.surv_backend" f2b_banned)
+  if [ -n "$f2b" ]; then
+    case " $f2b " in *" $RELAY_IP "*) fnd 2 bhost "fail2ban на BACKEND забанил адрес RELAY ${RELAY_IP}: SSH relay → backend будет срываться. Разбан: fail2ban-client set sshd unbanip ${RELAY_IP}." ;; esac
+    case " $f2b " in *" $PUB_IP "*) fnd 2 bhost "fail2ban на BACKEND забанил адрес вашего клиента ${PUB_IP}: прямой SSH с него не пройдёт. Разбан: fail2ban-client set sshd unbanip ${PUB_IP}." ;; esac
+  fi
+  # ---- внешняя проверка порта BACKEND ----
+  if [ -s "$TMPD/ext.out" ] && [ -z "$(kvget "$TMPD/ext.out" ext_skipped)" ] && [ "${BK_STATE:-}" != open ] && [ "${BK_STATE:-}" != reachable ]; then
+    local er en wo wn
+    er=$(kvn "$TMPD/ext.out" ext_ru_ok); en=$(kvn "$TMPD/ext.out" ext_ru_n); wo=$(kvn "$TMPD/ext.out" ext_w_ok); wn=$(kvn "$TMPD/ext.out" ext_w_n)
+    if [ "${wn:-0}" -gt 0 ] || [ "${en:-0}" -gt 0 ]; then
+      if [ "${wo:-0}" -ge $(( (${wn:-0} + 1) / 2 )) ] && [ "${wn:-0}" -gt 0 ] && [ "${en:-0}" -gt 0 ] && [ "${er:-0}" -lt $(( (${en:-0} + 1) / 2 )) ]; then
+        fnd 2 direct "Порт ${BACKEND_PORT} BACKEND открыт с внешних точек в других странах (${wo} из ${wn}), но из России недоступен (${er} из ${en}): это блокировка со стороны российских операторов, а не firewall BACKEND."
+      elif [ "${wn:-0}" -gt 0 ] && [ "${wo:-0}" -ge $(( (${wn:-0} + 1) / 2 )) ]; then
+        fnd 1 direct "С внешних точек порт ${BACKEND_PORT} BACKEND открыт (за рубежом ${wo} из ${wn}$([ "${en:-0}" -gt 0 ] && echo ", из России ${er} из ${en}")), а с вашего клиента нет: блокировка именно на вашем провайдере или для вашего адреса."
+      elif [ "${wn:-0}" -gt 0 ]; then
+        fnd 0 direct "Порт ${BACKEND_PORT} BACKEND закрыт и с внешних точек (${wo} из ${wn} за рубежом): он открыт только для relay (firewall BACKEND или фильтр хостера), к блокировке провайдером клиента это не относится."
+      fi
+    fi
+  fi
+  # ---- сравнение контрольных TCP-трасс ----
+  local trb trr trb443
+  trb=$(kvn "$TMPD/bk_direct.out" tr_bk_hop); trr=$(kvn "$TMPD/bk_direct.out" tr_relay_hop); trb443=$(kvn "$TMPD/bk_direct.out" tr_bk443_hop)
+  if [ -n "$trb" ] && [ -n "$trr" ] && [ "$trr" -gt "$trb" ]; then
+    fnd 0 direct "TCP-трасса до relay:443 доходит до хопа ${trr}, а до backend:${BACKEND_PORT} обрывается на хопе ${trb}${trb443:+ (до backend:443 — на ${trb443})}: TCP-пакеты к BACKEND отбрасываются после хопа ${trb}, а пакеты к relay проходят."
+  fi
+
 }
 for h in relay backend; do
   if [ "$h" = relay ] && [ $RELAY_OK -eq 1 ]; then
@@ -2566,6 +2729,29 @@ if [ ${#SPN_LIST[@]} -gt 0 ]; then
   for i in "${!SPN_LIST[@]}"; do [ "$i" -lt 6 ] && emit "    ${D}${SPN_LIST[$i]}${R}"; done
 fi
 emit "  ${D}условия: замеры скорости цепочки взяты с источника «${CH_SRC}»; профиль нагрузки «${ADAPT_CLASS}».${R}"
+
+# ---------- полнота отчёта: какие проверки не выполнились (выводы по таким участкам неполные) ----------
+MISS=(); PLAN_N=0
+chk() { PLAN_N=$((PLAN_N + 1)); eval "$2" >/dev/null 2>&1 || MISS+=("$1"); }
+chk "серверный сбор данных RELAY" '[ $RELAY_OK -ne 1 ] || grep -q "^хост:" "$TMPD/par.surv_relay"'
+chk "серверный сбор данных BACKEND" '[ $BACKEND_OK -ne 1 ] || grep -q "^хост:" "$TMPD/par.surv_backend"'
+chk "пинги и маршруты с BACKEND" '[ $BACKEND_OK -ne 1 ] || num_ok "$(pval backend\>relay LOSS)"'
+chk "скорость BACKEND в интернет" '[ $BACKEND_OK -ne 1 ] || [ -n "$(kvn "$TMPD/par.spd_backend" down1)" ]'
+chk "канал relay ↔ backend (SSH)" '[ $BACKEND_OK -ne 1 ] || [ -n "$(res_get r2b S)" ]'
+chk "масштабирование потоков relay ↔ backend" '[ $BACKEND_OK -ne 1 ] || [ -n "$(res_get r2b SC1)" ]'
+chk "замеры client ↔ BACKEND через relay" '[ $BACKEND_OK -ne 1 ] || { [ -n "$(res_get via D1)$(res_get via2 D1)" ] && [ -n "$(res_get via U1)$(res_get via2 U1)" ]; }'
+chk "сквозной тест Xray на relay" '[ $RELAY_OK -ne 1 ] || [ -n "$(kvget "$TMPD/bench.out" up1)" ]'
+chk "CPU RELAY во время теста" '[ $RELAY_OK -ne 1 ] || [ -n "$(kvn "$TMPD/watch.relay" cpu_peak)" ]'
+chk "CPU BACKEND во время теста" '[ $BACKEND_OK -ne 1 ] || [ -n "$(kvn "$TMPD/watch.backend" cpu_peak)" ]'
+chk "счётчики BACKEND за тест" '[ $BACKEND_OK -ne 1 ] || [ -n "$(gv SV_backend_pct "")" ]'
+if [ -s "$TMPD/chk.fail" ]; then while IFS= read -r ln; do PLAN_N=$((PLAN_N + 1)); MISS+=("$ln"); done <"$TMPD/chk.fail"; fi
+DONE_N=$((PLAN_N - ${#MISS[@]}))
+if [ ${#MISS[@]} -eq 0 ]; then emit "  Полнота отчёта      $(chip ok "${DONE_N} из ${PLAN_N} проверок")   ${D}все запланированные проверки выполнены${R}"
+else
+  if [ $((DONE_N * 100 / PLAN_N)) -lt 70 ]; then k=bad; else k=warn; fi
+  emit "  Полнота отчёта      $(chip $k "${DONE_N} из ${PLAN_N} проверок")   ${D}не выполнено: ${#MISS[@]}; выводы по этим участкам неполные, оценка скорости может быть искажена${R}"
+  for ln in "${MISS[@]}"; do emit "    ${D}нет данных: ${ln}${R}"; done
+fi
 if [ -z "${CLIENT_LINK:-}" ] && [ $VPN_ACTIVE -eq 0 ]; then
   emit "  ${D}VPN был выключен и ссылка клиента не передана: клиентские замеры к Cloudflare показывают прямой канал, а не цепочку. Для настоящего пути передайте ссылку клиента (vless://) при запуске.${R}"
 fi
@@ -2574,7 +2760,8 @@ MR_L=(); MR_V=(); MR_K=(); MR_T=()
 mrow() { MR_L+=("$1"); MR_V+=("$2"); MR_K+=("$3"); MR_T+=("$4"); }
 mflush() {
   local i w1=0 w2=0
-  for i in "${!MR_L[@]}"; do [ ${#MR_L[$i]} -gt $w1 ] && w1=${#MR_L[$i]}; [ ${#MR_V[$i]} -gt $w2 ] && w2=${#MR_V[$i]}; done
+  local c1 c2
+  for i in "${!MR_L[@]}"; do c1=$(clen "${MR_L[$i]}"); c2=$(clen "${MR_V[$i]}"); [ "$c1" -gt $w1 ] && w1=$c1; [ "$c2" -gt $w2 ] && w2=$c2; done
   for i in "${!MR_L[@]}"; do emit "  $(padc "${MR_L[$i]}" $w1)  $(padc "${MR_V[$i]}" $w2)  $(chip "${MR_K[$i]}" "${MR_T[$i]}")"; done
   MR_L=(); MR_V=(); MR_K=(); MR_T=()
 }
@@ -2601,6 +2788,13 @@ if [ "$(res_get relay BU)" = 1 ]; then mrow "Профиль загрузки н�
 elif [ -n "$(res_get relay BU)" ]; then mrow "Профиль загрузки на relay" "ровный" ok "ОК"; fi
 fz=$(res_get relay D1)
 if num_ok "$fz"; then if flt "$fz" 0.3; then mrow "«Заморозка» потока после ~16 КБ" "обнаружена" bad ЕСТЬ; else mrow "«Заморозка» потока после ~16 КБ" "не обнаружена" ok ОК; fi; fi
+ser=$(kvget "$TMPD/client.deep.out" dir_up_series)
+if [ -n "$ser" ] && [ "$(printf '%s\n' $ser | wc -l | tr -d ' ')" -ge 4 ]; then
+  sf=$(printf '%s\n' $ser | head -n2 | awk '{ s += $1 } END { printf "%.0f", s / NR }'); sl=$(printf '%s\n' $ser | tail -n2 | awk '{ s += $1 } END { printf "%.0f", s / NR }')
+  if awk -v a="$sf" -v b="$sl" 'BEGIN { exit !(b > 0 && a > b * 1.6) }'; then mrow "Серия загрузок в Cloudflare (начало → конец)" "${sf} → ${sl} Мбит/с" warn "ШЕЙПЕР"; else mrow "Серия загрузок в Cloudflare (начало → конец)" "${sf} → ${sl} Мбит/с" ok "РОВНО"; fi
+fi
+dk=$(kvn "$TMPD/client.deep.out" doh_ok); dt=$(kvn "$TMPD/client.deep.out" doh_total)
+if [ -n "$dt" ]; then if [ "${dk:-0}" -eq "$dt" ]; then mrow "DNS-over-HTTPS (3 сервера)" "работают все" ok ОК; elif [ "${dk:-0}" -eq 0 ]; then mrow "DNS-over-HTTPS (3 сервера)" "не отвечает ни один" bad БЛОК; else mrow "DNS-over-HTTPS (3 сервера)" "работают ${dk} из ${dt}" warn ЧАСТИЧНО; fi; fi
 if [ -n "$(kvget "$TMPD/client.deep.out" rep_down_bad)" ]; then
   rt=$(( $(num0 "$(kvget "$TMPD/client.deep.out" rep_down_bad)") + $(num0 "$(kvget "$TMPD/client.deep.out" rep_up_bad)") ))
   if [ "$rt" -eq 0 ]; then mrow "Повторные передачи 1 МБ (прямой путь)" "6 из 6 без ошибок" ok ОК; elif [ "$rt" -eq 1 ]; then mrow "Повторные передачи 1 МБ (прямой путь)" "1 ошибка из 6" warn ВНИМАНИЕ; else mrow "Повторные передачи 1 МБ (прямой путь)" "$rt ошибок из 6" bad ПЛОХО; fi
@@ -2640,6 +2834,11 @@ for h in relay backend; do
   k=$(retr_sev "$pv"); mrow "Повторы TCP на $(echo $h | tr a-z A-Z) за тест" "${pv}%" "$(sev_kind $k)" "$(sev_word $k)"
 done
 if [ -n "${TUN_CONNS:-}" ]; then if [ "$TUN_CONNS" -gt 8 ]; then k=warn; tt=МНОГО; else k=ok; tt=ОК; fi; mrow "Соединений в туннеле BACKEND → RELAY" "$TUN_CONNS" $k $tt; fi
+sb2=$(cat "$TMPD"/par.* "$TMPD"/out.[0-9]* 2>/dev/null | grep -ciE 'banner exchange|Connection timed out|Connection reset by|kex_exchange_identification|Connection refused')
+if [ "${sb2:-0}" -eq 0 ]; then mrow "SSH к серверам во время теста" "без срывов" ok ОК; else mrow "SSH к серверам во время теста" "срывов: ${sb2}" warn НЕСТАБИЛЕН; fi
+if [ -s "$TMPD/ext.out" ] && [ -z "$(kvget "$TMPD/ext.out" ext_skipped)" ]; then
+  mrow "Порт BACKEND с внешних точек (Россия / мир)" "$(kvn "$TMPD/ext.out" ext_ru_ok) из $(kvn "$TMPD/ext.out" ext_ru_n) / $(kvn "$TMPD/ext.out" ext_w_ok) из $(kvn "$TMPD/ext.out" ext_w_n)" info "ИНФО"
+fi
 if grep -q 'версии различаются' "$TMPD/par.surv_relay" 2>/dev/null; then mrow "Версии Xray RELAY / BACKEND" "различаются" warn ВНИМАНИЕ; fi
 mflush
 
@@ -2649,8 +2848,9 @@ if num_ok "$cdn" && num_ok "$cu1"; then
   mrow "Скорость цепочки ↓ / ↑ (${CH_SRC})" "$(fmt1 "$cdn") / $(fmt1 "$cu1") Мбит/с" $k "$(word_up $k)"
   [ -n "$ch_ratio" ] && mrow "Асимметрия цепочки (↓ / ↑)" "${ch_ratio}×" "$(ratio_kind "$ch_ratio" 1.7 3)" "$(word_ratio "$(ratio_kind "$ch_ratio" 1.7 3)")"
 fi
-u1min=$(kvget "$TMPD/bench.out" up1_min); u1max=$(kvget "$TMPD/bench.out" up1_max)
-if num_ok "$u1min" && num_ok "$u1max" && fgt "$u1min" 0.1; then ra=$(fdiv "$u1max" "$u1min"); if fgt "$ra" 2; then k=warn; tt=РАЗБРОС; else k=ok; tt=СТАБИЛЬНО; fi; mrow "Разброс загрузки по 3 замерам (мин – макс)" "${u1min} – ${u1max} Мбит/с" $k $tt; fi
+u1min=$(kvget "$TMPD/bench.out" up1_min); u1max=$(kvget "$TMPD/bench.out" up1_max); u1src="тест на relay"
+if [ -n "$(kvn "$TMPD/cc.out" cc_up1_min)" ]; then u1min=$(kvn "$TMPD/cc.out" cc_up1_min); u1max=$(kvn "$TMPD/cc.out" cc_up1_max); u1src="настоящий путь"; fi
+if num_ok "$u1min" && num_ok "$u1max" && fgt "$u1min" 0.1; then ra=$(fdiv "$u1max" "$u1min"); if fgt "$ra" 2; then k=warn; tt="РАЗБРОС (шейпер?)"; else k=ok; tt=СТАБИЛЬНО; fi; mrow "Разброс загрузки по 3 замерам: ${u1src} (мин – макс)" "${u1min} – ${u1max} Мбит/с" $k "$tt"; fi
 lt=$(kvget "$TMPD/bench.out" lat_ttfb); [ -n "$ccd" ] && lt=$(kvn "$TMPD/cc.out" cc_lat)
 if num_ok "$lt" && [ "$lt" -gt 0 ]; then if [ "$lt" -gt 500 ]; then k=bad; elif [ "$lt" -gt 250 ]; then k=warn; else k=ok; fi; mrow "Задержка через цепочку (до 1-го байта)" "${lt} мс" $k "$([ $k = ok ] && echo ОК || echo ВЫСОКАЯ)"; fi
 mflush
@@ -2722,5 +2922,7 @@ emit ""
 rbkv version "$RB_VERSION"; rbkv time "$(date -u '+%F %T')"
 rbkv score_all "$SC_ALL"; rbkv score_speed "$SC_SPEED"; [ $STEALTH_KNOWN -eq 1 ] && rbkv score_stealth "$SC_STEALTH"
 for i in "${!CMP_KEYS[@]}"; do case "${CMP_KEYS[$i]}" in score_*) continue ;; esac; [ -n "${CMP_NOW[$i]}" ] && rbkv "${CMP_KEYS[$i]}" "${CMP_NOW[$i]}"; done
-rbkv profile "$ADAPT_CLASS"; rbkv chain_source "$CH_SRC"; rbkv backend_direct "${BK_STATE:-н/д}"
+rbkv profile "$ADAPT_CLASS"; rbkv chain_source "$CH_SRC"; rbkv backend_direct "${BK_STATE:-н/д}"; rbkv completeness "${DONE_N}/${PLAN_N}"
+[ -n "$(kvn "$TMPD/client.deep.out" thr_slow)" ] && rbkv thr_slow "$(kvn "$TMPD/client.deep.out" thr_slow)"
+[ -n "$(kvget "$TMPD/client.deep.out" dir_up_series)" ] && rbkv dir_up_series "$(kvget "$TMPD/client.deep.out" dir_up_series)"
 finish_report
