@@ -19,7 +19,7 @@ if [ ! -t 0 ] && [ -z "${RB_SELF:-}" ]; then
 fi
 [ -n "${RB_SELF:-}" ] && rm -f "$RB_SELF"
 
-RB_VERSION="3.1"
+RB_VERSION="3.2"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -617,11 +617,12 @@ RSSH=(); BSSH=(); PROXY_CMD=""; SSH_X=()
 ssh_arrays() {
   local common=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o "UserKnownHostsFile=$TMPD/kh" -o LogLevel=ERROR
     -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o Compression=no
-    -o ControlMaster=auto -o "ControlPath=$TMPD/cm-%C" -o ControlPersist=120
     -o Ciphers=aes128-gcm@openssh.com,aes128-ctr,chacha20-poly1305@openssh.com)
-  RSSH=("${common[@]}" -i "$RKEY" -p "$RELAY_PORT")
-  BSSH=("${common[@]}" -i "${BKEY:-$RKEY}" -p "$BACKEND_PORT")
-  PROXY_CMD="ssh ${RSSH[*]} -o ControlMaster=no -o ControlPath=none -W %h:%p root@$RELAY_IP"
+  # одно переиспользуемое соединение на сервер; ControlPath с токеном %C нельзя помещать в строку ProxyCommand (ssh раскрывает в ней токены сам и падает)
+  local mux=(-o ControlMaster=auto -o "ControlPath=$TMPD/cm-%C" -o ControlPersist=120)
+  RSSH=("${common[@]}" "${mux[@]}" -i "$RKEY" -p "$RELAY_PORT")
+  BSSH=("${common[@]}" "${mux[@]}" -i "${BKEY:-$RKEY}" -p "$BACKEND_PORT")
+  PROXY_CMD="ssh ${common[*]} -o ControlMaster=no -o ControlPath=none -i $RKEY -p $RELAY_PORT -W %h:%p root@$RELAY_IP"
 }
 rs() { ssh "${SSH_X[@]}" "${RSSH[@]}" "root@$RELAY_IP" "$@"; }
 rsA() { ssh -A "${SSH_X[@]}" "${RSSH[@]}" "root@$RELAY_IP" "$@"; }
@@ -1428,10 +1429,10 @@ PY
   cup() { head -c 20971520 /dev/zero 2>/dev/null | curl -s -o /dev/null -m 45 -x "socks5h://127.0.0.1:$port" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{speed_upload} %{http_code}' 'https://speed.cloudflare.com/__up' 2>/dev/null | awk '$2 == 200 { print $1 }'; }
   cmed() { sort -n | awk '{ a[NR] = $1 } END { if (NR == 0) print ""; else if (NR % 2) print a[(NR + 1) / 2]; else printf "%.0f\n", (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
   clist() { awk '{ printf "%s%.1f", (NR > 1 ? " / " : ""), $1 * 8 / 1000000 }' "$1"; }
-  echo "— прогрев (не учитывается), затем три замера скорости"
+  echo "— прогрев (не учитывается), затем пять замеров скорости"
   cup >/dev/null; cdown >/dev/null
   : >"$tmp/up"; : >"$tmp/dn"
-  for rnd in 1 2 3; do u=$(cup); d=$(cdown); [ -n "$u" ] && echo "$u" >>"$tmp/up"; [ -n "$d" ] && echo "$d" >>"$tmp/dn"; done
+  for rnd in 1 2 3 4 5; do u=$(cup); d=$(cdown); [ -n "$u" ] && echo "$u" >>"$tmp/up"; [ -n "$d" ] && echo "$d" >>"$tmp/dn"; done
   u=$(cmed <"$tmp/up"); d=$(cmed <"$tmp/dn")
   echo "по настоящему пути: скачивание, 1 поток: $([ -n "$d" ] && echo "$(mbq "$d") Мбит/с (медиана; замеры $(clist "$tmp/dn"))" || echo недоступно)"
   echo "по настоящему пути: загрузка, 1 поток: $([ -n "$u" ] && echo "$(mbq "$u") Мбит/с (медиана; замеры $(clist "$tmp/up"))" || echo недоступно)"
@@ -2465,7 +2466,7 @@ analyze() {
   rcores=${RELAY_CORES:-1}
   if [ -n "$tnc" ]; then
     TUN_CONNS=$tnc
-    if [ "$tnc" -gt 8 ]; then fnd 1 rhost "Туннель BACKEND → RELAY состоит из ${tnc} параллельных соединений: на ${rcores} CPU выше 4–8 прироста скорости обычно нет (см. масштабирование потоков), а много одинаковых долгоживущих соединений к одному адресу — заметный поведенческий признак. Уменьшите XMUX_CONNECTIONS."
+    if [ "$tnc" -gt 8 ]; then fnd 1 rhost "Туннель BACKEND → RELAY состоит из ${tnc} параллельных соединений: на ${rcores} CPU выше 4–8 прироста скорости обычно нет (см. масштабирование потоков), а много одинаковых долгоживущих соединений к одному адресу — заметный поведенческий признак. Лимит соединений моста задаётся параметром TUNNEL_CONNECTIONS (ratburrow 4.29, по умолчанию 8; XMUX_CONNECTIONS относится к соединениям клиентов, а не моста)."
     else fnd 0 rhost "Туннель BACKEND → RELAY: ${tnc} параллельных соединений."; fi
   fi
   # ---- оффлоады сетевой карты ----
@@ -2513,13 +2514,18 @@ analyze() {
   tpv="${TP_relayssh:-}"
   if [ -n "$tpv" ]; then read -r tpn tpo _ <<<"$tpv"; [ "${tpo:-0}" -gt 0 ] && fnd 0 rhost "SSH на RELAY (порт ${RELAY_PORT}) открыт из интернета: сканер увидит OpenSSH. Для обычного сервера это нормально; доступ можно ограничить списком адресов, если ваш IP постоянен."; fi
   # ---- падение скорости загрузки у провайдера клиента (шейпер) ----
-  local ccu_min ccu_max ccu1 ccuN sers sf sl
+  local ccu_min ccu_max ccu1 ccuN sers sf sl serflat=""
+  sers=$(kvget "$TMPD/client.deep.out" dir_up_series)
+  if [ -n "$sers" ] && [ "$(printf '%s\n' $sers | wc -l | tr -d ' ')" -ge 4 ]; then
+    sf=$(printf '%s\n' $sers | head -n2 | awk '{ s += $1 } END { printf "%.0f", s / NR }'); sl=$(printf '%s\n' $sers | tail -n2 | awk '{ s += $1 } END { printf "%.0f", s / NR }')
+    if awk -v a="$sf" -v b="$sl" 'BEGIN { exit !(b > 0 && a > b * 1.6) }'; then serflat=0; else serflat=1; fi
+  fi
   ccu_min=$(kvn "$TMPD/cc.out" cc_up1_min); ccu_max=$(kvn "$TMPD/cc.out" cc_up1_max); ccu1=$(kvn "$TMPD/cc.out" cc_up1); ccuN=$(kvn "$TMPD/cc.out" cc_upN)
   if [ -n "$ccu1" ] && [ -n "$ccuN" ] && awk -v a="$ccuN" -v b="$ccu1" 'BEGIN { exit !(b > 20 && a < b * 0.7) }'; then
-    fnd 1 client "Параллельная загрузка по настоящему пути слабее одиночной: ${ADAPT_STREAMS} потока дают ${ccuN} Мбит/с, один — ${ccu1}. Суммарная скорость не растёт с числом потоков: так выглядит ограничение исходящей скорости (шейпер) у провайдера клиента."
+    fnd 1 client "Параллельная загрузка по настоящему пути слабее одиночной: ${ADAPT_STREAMS} потока дают ${ccuN} Мбит/с, один — ${ccu1}. Суммарная скорость не растёт с числом потоков.$([ "$serflat" = 1 ] && echo " Прямая серия загрузок в Cloudflare при этом ровная (${sers} Мбит/с): канал клиента держит скорость, значит просадка не у провайдера, а внутри цепочки (выбор соединения туннеля, потери между relay и backend, нагрузка relay).")$([ "$serflat" = 0 ] && echo " Прямая серия в Cloudflare тоже падает: ограничение исходящей скорости (шейпер) у провайдера клиента.")$([ -z "$serflat" ] && echo " Источник (провайдер клиента или цепочка) без прямой серии загрузок определить нельзя.")"
   fi
   if [ -n "$ccu_min" ] && [ -n "$ccu_max" ] && awk -v a="$ccu_min" -v b="$ccu_max" 'BEGIN { exit !(a > 0 && b > a * 2) }'; then
-    fnd 1 client "Одиночные загрузки по настоящему пути заметно разнятся от замера к замеру (${ccu_min} – ${ccu_max} Мбит/с): после нескольких быстрых загрузок подряд скорость падает до полки. Это похоже на ограничение исходящей скорости с «запасом» на начало (шейпер у провайдера клиента)."
+    fnd 1 client "Одиночные загрузки по настоящему пути заметно разнятся от замера к замеру (${ccu_min} – ${ccu_max} Мбит/с): скорость то высокая, то на порядок ниже.$([ "$serflat" = 1 ] && echo " Прямая серия загрузок в Cloudflare ровная (${sers} Мбит/с), поэтому причина не в провайдере клиента: вероятнее всего загрузка попадает на разные соединения туннеля BACKEND → RELAY, часть из которых работает намного хуже. Проверьте лимит соединений моста (TUNNEL_CONNECTIONS) и потери на пути relay ↔ backend.")$([ "$serflat" = 0 ] && echo " Прямая серия в Cloudflare тоже падает: это похоже на ограничение исходящей скорости (шейпер) у провайдера клиента.")"
   fi
   sers=$(kvget "$TMPD/client.deep.out" dir_up_series)
   if [ -n "$sers" ] && [ "$(printf '%s\n' $sers | wc -l | tr -d ' ')" -ge 4 ]; then
@@ -2733,6 +2739,7 @@ emit "  ${D}условия: замеры скорости цепочки взя�
 # ---------- полнота отчёта: какие проверки не выполнились (выводы по таким участкам неполные) ----------
 MISS=(); PLAN_N=0
 chk() { PLAN_N=$((PLAN_N + 1)); eval "$2" >/dev/null 2>&1 || MISS+=("$1"); }
+chk "SSH-доступ к BACKEND (без него нет серверных данных BACKEND, захвата пакетов и теста relay ↔ backend)" '[ -z "$BACKEND_IP" ] || [ $BACKEND_OK -eq 1 ]'
 chk "серверный сбор данных RELAY" '[ $RELAY_OK -ne 1 ] || grep -q "^хост:" "$TMPD/par.surv_relay"'
 chk "серверный сбор данных BACKEND" '[ $BACKEND_OK -ne 1 ] || grep -q "^хост:" "$TMPD/par.surv_backend"'
 chk "пинги и маршруты с BACKEND" '[ $BACKEND_OK -ne 1 ] || num_ok "$(pval backend\>relay LOSS)"'

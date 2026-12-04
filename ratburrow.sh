@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.28"
+RB_VERSION="4.29"
 NAME="RatBurrow"
 
 set -u
@@ -27,6 +27,11 @@ XMUX_BAD=""
 case "$XMUX_CONNECTIONS" in ''|*[!0-9]*) XMUX_BAD="$XMUX_CONNECTIONS"; XMUX_CONNECTIONS=4 ;; esac
 if [ "$XMUX_CONNECTIONS" -lt 1 ] || [ "$XMUX_CONNECTIONS" -gt 16 ]; then XMUX_BAD="$XMUX_CONNECTIONS"; XMUX_CONNECTIONS=4; fi
 export XMUX_CONNECTIONS
+TUNNEL_CONNECTIONS="${TUNNEL_CONNECTIONS:-8}"   # лимит TCP-соединений моста BACKEND → RELAY (xmux maxConnections моста): 2-16; 0 — не ограничивать (тогда Xray открывает соединения по числу параллельных потоков, их набегало 20+). Это не XMUX_CONNECTIONS: тот относится к соединениям клиентов с RELAY
+TUNNEL_BAD=""
+case "$TUNNEL_CONNECTIONS" in ''|*[!0-9]*) TUNNEL_BAD="$TUNNEL_CONNECTIONS"; TUNNEL_CONNECTIONS=8 ;; esac
+if [ "$TUNNEL_CONNECTIONS" -ne 0 ] && { [ "$TUNNEL_CONNECTIONS" -lt 2 ] || [ "$TUNNEL_CONNECTIONS" -gt 16 ]; }; then TUNNEL_BAD="$TUNNEL_CONNECTIONS"; TUNNEL_CONNECTIONS=8; fi
+export TUNNEL_CONNECTIONS
 TOTAL=12
 STEP=0
 SUB=0; SUBL=""; INFO=""
@@ -998,7 +1003,7 @@ chain_load() {  # читает результат chain_inbounds в переме
 
 # мост BACKEND: установка и запуск
 backend_bridge() {
-  rscript "$TMPD/bridge-install.sh" "$RELAY_IP" "$DOMAIN" "$TUNNEL_PATH" "$TUNNEL_UUID" "$VER_PATH" "${TUNNEL_OBFS:-0}" "$XRAY_VER" &&
+  rscript "$TMPD/bridge-install.sh" "$RELAY_IP" "$DOMAIN" "$TUNNEL_PATH" "$TUNNEL_UUID" "$VER_PATH" "${TUNNEL_OBFS:-0}" "$XRAY_VER" "$TUNNEL_CONNECTIONS" &&
     rscript "$TMPD/bridge-tools.sh"
 }
 
@@ -1383,7 +1388,7 @@ run_install() {
   # [10] мост на BACKEND
   section "BACKEND: мост Xray"
   step_run "Установка Xray $XRAY_VER (проверка SHA-256), запуск chain-bridge, инструменты обновления" backend_bridge || die "мост не запустился (journalctl -u chain-bridge на BACKEND)"
-  step_run "Сторож моста, keepalive HTTP/2, защита моста" rscript "$TMPD/watchdog-install.sh" || warn "сторож моста установлен не полностью (см. лог)"
+  step_run "Сторож моста, keepalive HTTP/2, защита моста" rscript "$TMPD/watchdog-install.sh" "$TUNNEL_CONNECTIONS" || warn "сторож моста установлен не полностью (см. лог)"
   step_run "BACKEND: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" rscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти на BACKEND применены не полностью (см. лог)"
   step_run "SSH-ключ RELAY для перезапуска моста (разрешена только эта команда)" setup_restart_key || warn "ключ для перезапуска моста не настроен (см. лог): RELAY не сможет сам перезапустить мост"
 
@@ -1546,7 +1551,7 @@ _run_component_update() {
   step_run "RELAY: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" net_tune_install || warn "fq на RELAY не применён (см. лог)"
   section "BACKEND"
   step_run "Инструменты моста (chain-update-bridge записывает версию Xray)" rscript "$TMPD/bridge-tools.sh" || die "инструменты моста не обновлены (см. лог)"
-  step_run "Сторож моста (запоминает версию Xray) и команда «версия» для RELAY" rscript "$TMPD/watchdog-install.sh" || die "BACKEND не обновлён (см. лог)"
+  step_run "Сторож моста (запоминает версию Xray) и команда «версия» для RELAY" rscript "$TMPD/watchdog-install.sh" "$TUNNEL_CONNECTIONS" || die "BACKEND не обновлён (см. лог)"
   step_run "BACKEND: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск); мост перезапустится" rscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти на BACKEND применены не полностью (см. лог)"
   step_run "BACKEND: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" rscript "$TMPD/net-tune.sh" || warn "fq на BACKEND не применён (см. лог)"
   section "Скорость отправки"
@@ -1599,7 +1604,12 @@ xray_notice() {
   if [ -n "$pv" ] && [ "$lv" != "$pv" ]; then
     XRAY_MISMATCH=1
     warn "Версии Xray различаются: RELAY $lv, BACKEND $pv. В меню есть пункт «Обновить Xray» (сначала проба на BACKEND, при неудаче откат)."
-    /usr/local/bin/chain-incident "Xray" "версии Xray на RELAY и BACKEND различаются" "RELAY $lv, BACKEND $pv (обнаружено при запуске скрипта): выберите в меню «Обновить Xray»" >/dev/null 2>&1
+    if [ "$(marker_get XRAY_MISMATCH_LOGGED 2>/dev/null)" != "$lv|$pv" ]; then
+      /usr/local/bin/chain-incident "Xray" "версии Xray на RELAY и BACKEND различаются" "RELAY $lv, BACKEND $pv (обнаружено при запуске скрипта): выберите в меню «Обновить Xray»" >/dev/null 2>&1
+      marker_set XRAY_MISMATCH_LOGGED "$lv|$pv"
+    fi
+  elif [ -n "$pv" ] && [ "$lv" = "$pv" ]; then
+    marker_set XRAY_MISMATCH_LOGGED ""
   elif [ "$tried" = 1 ] && [ -z "$pv" ]; then
     warn "Не удалось узнать версию Xray на BACKEND (по SSH-ключу $key); сравнить версии нельзя"
   fi
@@ -1958,6 +1968,7 @@ main() {
   preflight
   load_parts
   [ -z "$XMUX_BAD" ] || warn "XMUX_CONNECTIONS=$XMUX_BAD вне диапазона 1-16: использую 4"
+  [ -z "$TUNNEL_BAD" ] || warn "TUNNEL_CONNECTIONS=$TUNNEL_BAD вне диапазона 0 или 2-16: использую 8"
   refresh_marker_status
   show_marks
   startup_checks
