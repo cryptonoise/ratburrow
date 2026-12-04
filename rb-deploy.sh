@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.28"
+RB_PART_VERSION="4.29"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -1411,7 +1411,7 @@ PYEOF
   # BACKEND: мост Xray (обратный туннель к RELAY)
   cat > "$D/bridge-install.sh" <<'EOF'
 set -Eeuo pipefail
-RELAY="$1"; DOMAIN="$2"; TPATH="$3"; TUUID="$4"; VPATH="${5:-}"; TOBFS="${6:-0}"; XRAYV="${7:-}"
+RELAY="$1"; DOMAIN="$2"; TPATH="$3"; TUUID="$4"; VPATH="${5:-}"; TOBFS="${6:-0}"; XRAYV="${7:-}"; TCONN="${8:-8}"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 case "$(uname -m)" in
   x86_64 | amd64) ARCH=64 ;;
@@ -1435,9 +1435,13 @@ unzip -oq "$tmp/x.zip" xray -d "$tmp"
 install -m 755 "$tmp/xray" /usr/local/bin/chain-xray
 id chainbridge >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin chainbridge
 mkdir -p /etc/chain-bridge
-python3 - "$RELAY" "$DOMAIN" "$TPATH" "$TUUID" "$TOBFS" <<'PY'
+python3 - "$RELAY" "$DOMAIN" "$TPATH" "$TUUID" "$TOBFS" "$TCONN" <<'PY'
 import json, re, subprocess, sys
-relay, domain, tpath, tuuid, tobfs = sys.argv[1:6]
+relay, domain, tpath, tuuid, tobfs, tconn = sys.argv[1:7]
+# xmux моста: keepalive и лимит TCP-соединений. Без maxConnections Xray открывает соединения по числу параллельных потоков (их набегало 20 и более),
+# а на одном ядре и пути с потерями много малозагруженных соединений хуже нескольких «прогретых»; 0 — не ограничивать
+bridge_xmux = {"hKeepAlivePeriod": 15}
+if tconn.isdigit() and int(tconn) > 0: bridge_xmux["maxConnections"] = int(tconn)
 cfg = {
     "log": {"loglevel": "warning", "access": "none"},
     "outbounds": [
@@ -1447,7 +1451,7 @@ cfg = {
                             "tlsSettings": {"serverName": domain, "fingerprint": "chrome", "alpn": ["h2"]},
                             "xhttpSettings": {"host": domain, "path": "/" + tpath + "/", "mode": "stream-up", "xPaddingBytes": "100-1000",
                                             # keepalive HTTP/2 (PING раз в ~15 с): без него молча умершее соединение мост замечает только через минуты
-                                            "xmux": {"hKeepAlivePeriod": 15}}}},
+                                            "xmux": bridge_xmux}}},
         # ВАЖНО: без явных finalRules Xray блокирует весь трафик reverse-моста (vless-reverse) на 30–90 с.
         # geoip:private не используем — ему нужен geoip.dat, а на BACKEND ставится только бинарник xray.
         {"tag": "direct", "protocol": "freedom",
@@ -1660,7 +1664,11 @@ if [ "$conns" -ge 1 ] && { [ "${CHAIN_HEALTH_FORCE_E2E:-0}" = 1 ] || [ $((now - 
   e2e_ts=$now
   if [ "$e2e" = fail ]; then
     ef=$((ef + 1))
-    inc "цепочка" "сквозная проверка не прошла" "запрос клиент → nginx → мост → интернет не получил ответа"
+    # состояние на момент сбоя: по нему потом видно, где порвалось (мост, служба, нагрузка, сеть до BACKEND)
+    fctx="соединений моста: ${conns}; nginx: $(systemctl is-active nginx 2>&1 | head -n1); x-ui: $(systemctl is-active x-ui 2>&1 | head -n1); нагрузка: $(cut -d' ' -f1 /proc/loadavg 2>/dev/null); свободно ОЗУ: $(awk '/MemAvailable/ { printf "%d МБ", $2 / 1024 }' /proc/meminfo 2>/dev/null)"
+    fbip=$(sed -n 's/^BACKEND_IP=//p' /root/.chain-setup.conf 2>/dev/null | head -n1)
+    if [ -n "$fbip" ]; then fping=$(ping -c 2 -W 1 -q "$fbip" 2>/dev/null | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n1); fctx="$fctx; ping BACKEND: потери ${fping:-нет ответа}%"; fi
+    inc "цепочка" "сквозная проверка не прошла" "запрос клиент → nginx → мост → интернет не получил ответа; на момент сбоя — $fctx"
   elif [ "$e2e" = ok ]; then
     [ "$ef" -ge 1 ] && inc --ok "цепочка" "сквозная проверка проходит"
     ef=0
@@ -1903,14 +1911,19 @@ set -Eeuo pipefail
 CF=/etc/chain-bridge/config.json
 [ -f "$CF" ] && [ -f /etc/chain-bridge/sync.conf ] && [ -x /usr/local/bin/chain-xray ] || { echo "мост chain-bridge не установлен" >&2; exit 1; }
 NEW="${CF%.json}.next.json"   # Xray определяет формат по расширению: временный файл тоже *.json
-changed=$(python3 - "$CF" "$NEW" <<'PY'
+changed=$(python3 - "$CF" "$NEW" "${1:-0}" <<'PY'
 import json, re, subprocess, sys
 f = sys.argv[1]
+tc = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 0
 c = json.load(open(f))
 changed = 0
 xm = c["outbounds"][0]["streamSettings"]["xhttpSettings"].setdefault("xmux", {})
 if "hKeepAlivePeriod" not in xm:
     xm["hKeepAlivePeriod"] = 15
+    changed = 1
+# лимит соединений моста: своё значение (в том числе заданное руками) не перезаписывается
+if tc > 0 and "maxConnections" not in xm:
+    xm["maxConnections"] = tc
     changed = 1
 # свои публичные адреса BACKEND — в список запретов выхода (через туннель нельзя обращаться к самому серверу по его внешнему IP)
 own = []
@@ -1934,7 +1947,17 @@ PY
 )
 if [ "$changed" = 1 ]; then
   chown --reference="$CF" "$NEW"; chmod --reference="$CF" "$NEW"
-  if /usr/local/bin/chain-xray run -test -c "$NEW" >/dev/null 2>&1; then mv -f "$NEW" "$CF"; else rm -f "$NEW"; echo "обновлённый конфиг моста не прошёл проверку Xray" >&2; exit 1; fi
+  if /usr/local/bin/chain-xray run -test -c "$NEW" >/dev/null 2>&1; then
+    cp -f "$CF" "$CF.prev"; mv -f "$NEW" "$CF"
+    # новый конфиг применяется перезапуском моста; если мост не поднялся и не подключился к RELAY, возвращается прежний
+    systemctl restart chain-bridge 2>/dev/null || true
+    sleep 6
+    if ! systemctl is-active --quiet chain-bridge || ! ss -tnH state established '( dport = :443 )' 2>/dev/null | grep -q .; then
+      mv -f "$CF.prev" "$CF"; systemctl restart chain-bridge 2>/dev/null || true
+      echo "мост не подключился с новым лимитом соединений: возвращён прежний конфиг" >&2; exit 1
+    fi
+    rm -f "$CF.prev"
+  else rm -f "$NEW"; echo "обновлённый конфиг моста не прошёл проверку Xray" >&2; exit 1; fi
 fi
 mkdir -p /var/lib/chain-bridge/watchdog
 cat > /usr/local/bin/chain-watchdog <<'EOT_WD'
