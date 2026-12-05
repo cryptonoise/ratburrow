@@ -17,27 +17,25 @@
 
 Версия `RB_PART_VERSION` в `rb-deploy.sh` и `rb-prepare.sh` должна совпадать с `RB_VERSION` в `ratburrow.sh`. Для локального запуска положите файлы в один каталог или задайте `RB_PARTS_DIR`.
 
-Установка и запуск основного скрипта:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/ratburrow.sh | sudo bash
-```
-
-## Краткий гайд по установке
+## Подготовка
 
 Понадобятся два VPS на Debian/Ubuntu с `systemd` и `apt`: **RELAY** (сервер, к которому подключаются пользователи) и **BACKEND** (сервер, через который идёт выход в интернет). Также нужны домен и отдельная SSH-пара ключей.
 
-Для домена настройте A-запись на публичный IPv4 RELAY в режиме **DNS only** и удалите AAAA-запись, если она есть. RatBurrow проверяет, что домен разрешается ровно в IPv4 RELAY и что AAAA отсутствует; иначе выпуск сертификата или подключение может не пройти.
+Для домена настройте A-запись на публичный IPv4 RELAY.
 
-### Создать SSH-ключ на Windows
+### SSH-ключи
 
-В PowerShell на своём компьютере:
+Скрипт работает только с SSH-ключами для доступа к серверам.
+
+Для их генерации, выполните PowerShell на своём компьютере:
 
 ```powershell
 $key = Join-Path $env:USERPROFILE "Downloads\private.key"
 ssh-keygen -t ed25519 -f $key -C "RatBurrow"
 ssh-keygen -y -f $key | Out-File (Join-Path $env:USERPROFILE "Downloads\public.key") -Encoding ascii
 ```
+
+Ключи будут созданы в папке Загрузки вашего пользователя.
 
 При запросе passphrase оставьте поле пустым и подтвердите пустой ввод ещё раз: RatBurrow не принимает ключи, защищённые passphrase. `private.key` храните в секрете и никому не отправляйте. На серверах используется только `public.key`.
 
