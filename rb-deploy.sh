@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.29"
+RB_PART_VERSION="4.30"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -2204,13 +2204,19 @@ case "$(uname -m)" in x86_64 | amd64) ARCH=64 ;; aarch64 | arm64) ARCH=arm64-v8a
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 URL="https://github.com/XTLS/Xray-core/releases/download/v$target/Xray-linux-$ARCH.zip"
 if ! curl -fsSL --retry 3 --max-time 300 -o "$tmp/x.zip" "$URL" || ! curl -fsSL --retry 3 --max-time 60 -o "$tmp/x.dgst" "$URL.dgst"; then
-  log "версия $target недоступна на GitHub — пропуск"; inc "обновление Xray" "версия $target не скачана" "GitHub не отдал файл или нет связи"; exit 1
+  log "версия $target недоступна на GitHub — пропуск, BACKEND не менялся"; inc "обновление Xray" "версия $target не скачана" "GitHub не отдал файл или нет связи; BACKEND остался на ${cur:-?}"; exit 2
 fi
 want=$(sed -n 's/^SHA2-256= *//p' "$tmp/x.dgst" | head -n1 | tr -d '[:space:]')
 have=$(sha256sum "$tmp/x.zip" | awk '{ print $1 }')
-[ -n "$want" ] && [ "$want" = "$have" ] || { log "контрольная сумма $target не совпала — отмена"; inc "обновление Xray" "контрольная сумма $target не совпала" "обновление отменено"; exit 1; }
-unzip -oq "$tmp/x.zip" xray -d "$tmp" || { log "не удалось распаковать $target"; exit 1; }
-"$tmp/xray" run -test -c /etc/chain-bridge/config.json >/dev/null 2>&1 || { log "конфиг моста не проходит проверку версией $target — отмена"; inc "обновление Xray" "версия $target не приняла конфиг моста" "обновление отменено"; exit 1; }
+[ -n "$want" ] && [ "$want" = "$have" ] || { log "контрольная сумма $target не совпала — отмена, BACKEND не менялся"; inc "обновление Xray" "контрольная сумма $target не совпала" "обновление отменено; BACKEND остался на ${cur:-?}"; exit 2; }
+unzip -oq "$tmp/x.zip" xray -d "$tmp" || { log "не удалось распаковать $target, BACKEND не менялся"; exit 2; }
+# проверка конфига моста новой версией: ответ Xray сохраняется в журнал, чтобы причина была видна
+terr=$("$tmp/xray" run -test -c /etc/chain-bridge/config.json 2>&1) || {
+  terr=$(printf '%s' "$terr" | tail -n 3 | tr '\n' ' ' | cut -c1-300)
+  log "конфиг моста не проходит проверку версией $target (${terr}) — отмена, BACKEND не менялся"
+  inc "обновление Xray" "версия $target не приняла конфиг моста" "BACKEND остался на ${cur:-?}; ответ Xray: ${terr}"
+  exit 2
+}
 cp -f "$BIN" "$BIN.prev"
 install -m 755 "$tmp/xray" "$BIN.new" && mv -f "$BIN.new" "$BIN"
 mark_xray "$target"
@@ -2381,6 +2387,51 @@ con.commit()
 print("изменено: " + ", ".join(changed) + " (нужен перезапуск x-ui)")
 sys.exit(0)
 __CHAIN_EOF_RELAY_HARDEN_PY__
+
+  cat > "$D/relay-tunnel-verify.py" <<'__CHAIN_EOF_RELAY_TUNNEL_VERIFY_PY__'
+#!/usr/bin/env python3
+# Клиент туннеля в базе 3x-ui должен нести поле reverse {tag: r-tunnel}. После ручного обновления панели оно может пропасть:
+# мост подключается, а интернета нет (трафик пользователей некуда направлять). Скрипт проверяет поле и при необходимости возвращает его.
+# Перед правкой делает копию базы. Код возврата: 0 — в порядке или исправлено, 1 — ошибка.
+import json, os, shutil, sqlite3, sys, time
+
+DB = os.environ.get("CHAIN_XUI_DB", "/etc/x-ui/x-ui.db")
+if not os.path.exists(DB):
+    print("база 3x-ui не найдена: %s" % DB)
+    sys.exit(1)
+con = sqlite3.connect(DB, timeout=30)
+cols = [r[1] for r in con.execute("pragma table_info(inbounds)")]
+sel = "select id, remark, tag, settings from inbounds" if "tag" in cols else "select id, remark, '', settings from inbounds"
+fixed, seen = [], 0
+for iid, remark, tag, st in con.execute(sel).fetchall():
+    if "TUNNEL" not in ((remark or ""), (tag or "")):
+        continue
+    seen += 1
+    try:
+        settings = json.loads(st)
+    except Exception as e:
+        print("настройки инбаунда TUNNEL не разобраны: %s" % e)
+        sys.exit(1)
+    changed = False
+    for c in settings.get("clients", []):
+        rv = c.get("reverse")
+        if not (isinstance(rv, dict) and rv.get("tag")):
+            c["reverse"] = {"tag": "r-tunnel"}
+            changed = True
+    if changed:
+        shutil.copy2(DB, "%s.bak-%s" % (DB, time.strftime("%Y%m%d-%H%M%S")))
+        con.execute("update inbounds set settings=? where id=?", (json.dumps(settings, ensure_ascii=False), iid))
+        con.commit()
+        fixed.append(iid)
+if not seen:
+    print("инбаунд TUNNEL в базе не найден")
+    sys.exit(1)
+if fixed:
+    print("у клиента туннеля восстановлено поле reverse (r-tunnel): нужен перезапуск x-ui")
+else:
+    print("клиент туннеля в порядке: reverse r-tunnel на месте")
+sys.exit(0)
+__CHAIN_EOF_RELAY_TUNNEL_VERIFY_PY__
 
   cat > "$D/failclosed.py" <<'__CHAIN_EOF_FAILCLOSED_PY__'
 #!/usr/bin/env python3
