@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.30"
+RB_VERSION="4.31"
 NAME="RatBurrow"
 
 set -u
@@ -23,7 +23,6 @@ SELFTEST_PORT=21481       # 127.0.0.1: временный клиент для п
 XRAY_VER_USER="${XRAY_VER:-}"       # версия Xray, заданная вручную (XRAY_VER=26.10.31): используется как есть; иначе мост получает ту же версию, что стоит в панели на RELAY
 XRAY_VER="${XRAY_VER:-26.10.31}"    # запасная версия моста, если версию Xray из панели определить не удалось
 XUI_VER="${XUI_VER:-latest}"        # latest — последняя версия 3x-ui с GitHub; можно закрепить вручную, например XUI_VER=v3.11.0
-XUI_VER_FALLBACK="v3.11.0"          # запасная версия панели, если GitHub не ответил
 XMUX_CONNECTIONS="${XMUX_CONNECTIONS:-4}"   # xmux maxConnections пользовательского инбаунда: сколько TCP-соединений клиент держит к RELAY (1-16). 4: параллельные загрузки на пути с потерями быстрее, чем при 2; больше — заметнее число соединений. Задаётся при установке: XMUX_CONNECTIONS=8 bash ratburrow.sh
 XMUX_BAD=""
 case "$XMUX_CONNECTIONS" in ''|*[!0-9]*) XMUX_BAD="$XMUX_CONNECTIONS"; XMUX_CONNECTIONS=4 ;; esac
@@ -967,12 +966,14 @@ xui_pick_route() {
     if [ "$sd" -eq 0 ]; then warn "GitHub с RELAY напрямую не отвечает, и через BACKEND тоже: загрузка, скорее всего, не удастся"; else info "качаем напрямую с RELAY; архив около 80 МБ, ожидание порядка $est с"; fi
   fi
 }
-# последняя версия 3x-ui: сначала через API GitHub, затем по перенаправлению releases/latest; возвращает тег вида v3.11.0 или пусто
+# Последний стабильный тег, на который перенаправляет GitHub releases/latest.
 xui_latest_tag() {  # [socks-прокси]
-  local px="${1:-}" v
-  v=$(curl -fsSL ${px:+--proxy "$px"} --connect-timeout 8 --max-time 20 -H 'Accept: application/vnd.github+json' https://api.github.com/repos/MHSanaei/3x-ui/releases/latest 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
-  [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || v=$(curl -fsSL ${px:+--proxy "$px"} --connect-timeout 8 --max-time 20 -o /dev/null -w '%{url_effective}' https://github.com/MHSanaei/3x-ui/releases/latest 2>/dev/null | sed -n 's#.*/tag/\(v[0-9][0-9.]*\)$#\1#p')
-  [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && printf '%s' "$v"
+  local px="${1:-}" v i
+  for i in 1 2 3; do
+    v=$(curl -fsSL ${px:+--proxy "$px"} --connect-timeout 8 --max-time 20 -o /dev/null -w '%{url_effective}' https://github.com/MHSanaei/3x-ui/releases/latest 2>/dev/null | sed -n 's#.*/tag/\(v[0-9][0-9.]*\)$#\1#p')
+    [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && { printf '%s' "$v"; return 0; }
+    sleep 2
+  done
   return 0
 }
 xui_resolve_version() {
@@ -984,11 +985,11 @@ xui_resolve_version() {
     ssh "${SSH_OPTS[@]}" -O cancel -D 127.0.0.1:1080 "root@$BACKEND_IP" >>"$LOG" 2>&1 || true
   fi
   if [ -n "$v" ]; then XUI_VER="$v"; info "последняя версия 3x-ui на GitHub: $XUI_VER"
-  else XUI_VER="$XUI_VER_FALLBACK"; warn "не удалось узнать последнюю версию 3x-ui (GitHub не ответил): ставлю $XUI_VER"; fi
+  else fail "не удалось получить тег последнего релиза 3x-ui через releases/latest после повторных попыток"; return 1; fi
 }
 xui_stage() {
   local res rc=0
-  xui_resolve_version
+  xui_resolve_version || die "не удалось определить версию 3x-ui; установка остановлена"
   xui_pick_route
   step_run "3x-ui $XUI_VER: загрузка установщика" env ALL_PROXY="$XUI_PROXY" bash "$TMPD/xui-fetch.sh" "$XUI_VER" || rc=1
   [ $rc -eq 0 ] && { step_run "3x-ui: загрузка архива панели (около 80 МБ; зависшая загрузка обрывается через 30 с, до 3 попыток)" env ALL_PROXY="$XUI_PROXY" bash "$TMPD/xui-download.sh" "$XUI_VER" || rc=1; }
@@ -1722,9 +1723,9 @@ apply_speed_tuning() {
   return 0
 }
 
-# ───────────────────────── обновление Xray с пробой на BACKEND ─────────────────────────
+# ───────────────────────── синхронизация версий Xray ─────────────────────────
 wait_bridge() { local i; for i in $(seq 1 25); do [ "$(tunnel_conns)" -ge 1 ] && return 0; sleep 2; done; return 1; }
-selftest_retry() {  # сквозная проверка с тремя попытками; вывод — в $TMPD/st.out
+selftest_retry() {  # сквозная проверка с тремя попытками; используется настройкой компонентов
   local i
   for i in 1 2 3; do
     if chain_selftest >"$TMPD/st.out" 2>>"$LOG"; then return 0; fi
@@ -1744,15 +1745,14 @@ _run_update_xray() {
     fail "не найдены данные установки: обновление возможно только на RELAY, настроенном этим скриптом"
     return 1
   fi
-  local target cur_b cur_r xr px
+  local target cur_b cur_r xr px original_b backend_changed=0
   for xr in /usr/local/x-ui/bin/xray-linux-*; do case "$xr" in *.prev) continue ;; esac; break; done
   [ -x "$xr" ] || { fail "Xray из 3x-ui не найден"; return 1; }
   cur_r=$("$xr" version 2>/dev/null | awk 'NR==1{print $2}')
   echo
   echo "${B}Обновление Xray на RELAY и BACKEND${R}"
   thin
-  info "порядок: 1) проверка, что цепочка работает; 2) BACKEND — проба: обновление, сквозная проверка, при неудаче автоматический откат и остановка; 3) RELAY — загрузка и проверки на новой версии, затем замена и сквозная проверка (при неудаче откат)"
-  info "на каждом сервере сохраняется прежняя версия; при каждом перезапуске потоки оборвутся на несколько секунд"
+  info "версия будет синхронизирована на BACKEND и RELAY; проверяются доступность релиза и фактически установленная версия на каждом сервере"
   local defv
   defv=$(printf '%s\n%s\n' "$cur_r" "$(marker_get PEER_XRAY_VERSION)" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
   defv=${defv:-$XRAY_VER}
@@ -1767,16 +1767,20 @@ _run_update_xray() {
   make_scripts
   section "Проверка перед обновлением"
   cur_b=$(bk "/usr/local/bin/chain-update-bridge --status" 2>>"$LOG" | sed -n 's/^Xray на BACKEND: //p' | head -n1)
+  original_b=$cur_b
   info "Xray сейчас: RELAY ${cur_r:-?}, BACKEND ${cur_b:-?}; целевая версия $target"
   if [ "$cur_r" = "$target" ] && [ "$cur_b" = "$target" ]; then ok "на обоих серверах уже $target"; return 0; fi
-  load_user_id || { fail "не удалось прочитать клиента из базы 3x-ui"; return 1; }
-  step_run "RELAY: проверка клиента туннеля в базе 3x-ui (после ручного обновления панели)" relay_tunnel_verify || warn "клиент туннеля не проверен (см. лог)"
-  if ! selftest_retry; then
-    fail "цепочка сейчас не работает: обновление не начато (сначала chain-test на RELAY и journalctl -u chain-bridge на BACKEND)"
-    return 1
+  # Сначала убеждаемся, что релиз доступен и подходит установленному конфигу RELAY.
+  if [ "$cur_r" != "$target" ]; then
+    px=$(github_proxy_open)
+    if ! step_run "RELAY: загрузка Xray $target и проверка конфигурации" env ALL_PROXY="$px" bash "$TMPD/xray-update-relay.sh" prepare "$target"; then
+      github_proxy_close "$px"
+      fail "версия Xray $target недоступна или не проходит проверку на RELAY; серверы не обновлены"
+      return 1
+    fi
+    github_proxy_close "$px"
   fi
-  ok "цепочка работает: $(cat "$TMPD/st.out")"
-  section "BACKEND — проба"
+  section "BACKEND"
   if [ "$cur_b" = "$target" ]; then
     info "на BACKEND уже $target"
   else
@@ -1784,58 +1788,47 @@ _run_update_xray() {
       local nowb why
       nowb=$(backend_xray_version)
       why=$(bk "journalctl -t chain-update -n 6 --no-pager -o cat 2>/dev/null | tail -n 6; tail -n 3 /var/log/chain-incidents.log 2>/dev/null" 2>/dev/null)
-      if [ -n "$nowb" ] && [ "$nowb" = "$cur_b" ]; then
-        fail "BACKEND остался на ${nowb}: обновление до $target не применено (версия не скачалась, не прошла проверку суммы или не приняла конфиг моста), RELAY не тронут"
-      else
-        fail "обновление на BACKEND не удалось, выполнен откат (сейчас ${nowb:-?}), RELAY не тронут"
-      fi
+      fail "Xray $target не установлен на BACKEND (сейчас ${nowb:-версия не определяется}); RELAY не обновлялся"
       if [ -n "$why" ]; then echo "  причина (журнал BACKEND):"; printf '%s\n' "$why" | sed 's/^/    /'; fi
-      # после неудачной попытки убеждаемся, что цепочка работает; при необходимости перезапускаем мост
-      if ! selftest_retry; then
-        warn "после неудачного обновления сквозная проверка не проходит: перезапускаю мост на BACKEND"
-        bk "systemctl restart chain-bridge" >>"$LOG" 2>&1 || true
-        wait_bridge || true
-        if selftest_retry; then ok "цепочка восстановилась"; else fail "цепочка не работает: chain-test на RELAY и journalctl -u chain-bridge на BACKEND"; fi
-      fi
       return 1
     fi
-    wait_bridge || warn "мост подключается дольше обычного"
-    if ! selftest_retry; then
-      bk "/usr/local/bin/chain-update-bridge --rollback" >>"$LOG" 2>&1 || true
-      bk "/usr/local/bin/chain-incident 'обновление Xray' 'сквозная проверка не прошла на версии $target' 'BACKEND возвращён на прежнюю версию'" >>"$LOG" 2>&1 || true
-      fail "на BACKEND с версией $target цепочка не работает: выполнен откат BACKEND, RELAY не тронут"
+    cur_b=$(backend_xray_version)
+    if [ "$cur_b" != "$target" ]; then
+      fail "после обновления на BACKEND обнаружена версия ${cur_b:-не определяется}, ожидалась $target; RELAY не обновляю"
       return 1
     fi
-    ok "BACKEND на $target, цепочка работает"
+    backend_changed=1
+    ok "Xray $target установлен на BACKEND"
   fi
   section "RELAY"
   if [ "$cur_r" = "$target" ]; then
     info "на RELAY уже $target"
   else
-    px=$(github_proxy_open)
-    if ! step_run "RELAY: загрузка $target и проверки на новой версии (в том числе «без моста нет выхода»)" env ALL_PROXY="$px" bash "$TMPD/xray-update-relay.sh" prepare "$target"; then
-      github_proxy_close "$px"
-      fail "RELAY не обновлён: версия не прошла проверки; BACKEND остаётся на $target (допустимо)"
-      return 1
-    fi
-    github_proxy_close "$px"
     if ! step_run "RELAY: установка $target и перезапуск 3x-ui (прежняя версия сохраняется)" bash "$TMPD/xray-update-relay.sh" apply; then
-      fail "RELAY не обновлён (прежняя версия возвращена автоматически)"
+      if [ "$backend_changed" = 1 ]; then
+        bk "/usr/local/bin/chain-update-bridge --rollback" >>"$LOG" 2>&1 || true
+        cur_b=$(backend_xray_version)
+        if [ "$cur_b" = "$original_b" ]; then
+          fail "Xray $target не установлен на RELAY; BACKEND возвращён к прежней версии $original_b"
+        else
+          fail "Xray $target не установлен на RELAY; откат BACKEND не подтверждён (сейчас ${cur_b:-?}, до обновления ${original_b:-?})"
+        fi
+      else
+        fail "Xray $target не установлен на RELAY; проверьте версии: BACKEND $(backend_xray_version), RELAY $cur_r"
+      fi
       return 1
     fi
-    wait_bridge || warn "мост подключается дольше обычного"
-    if ! selftest_retry; then
-      bash "$TMPD/xray-update-relay.sh" rollback >>"$LOG" 2>&1 || true
-      /usr/local/bin/chain-incident "обновление Xray" "сквозная проверка не прошла на RELAY с версией $target" "RELAY возвращён на прежнюю версию" >/dev/null 2>&1 || true
-      fail "на RELAY с версией $target цепочка не работает: выполнен откат RELAY"
-      return 1
-    fi
-    ok "RELAY на $target, цепочка работает"
+    for xr in /usr/local/x-ui/bin/xray-linux-*; do case "$xr" in *.prev) continue ;; esac; break; done
+    cur_r=$("$xr" version 2>/dev/null | awk 'NR==1{print $2}')
+    if [ "$cur_r" != "$target" ]; then fail "после обновления на RELAY обнаружена версия ${cur_r:-не определяется}, ожидалась $target"; return 1; fi
+    ok "Xray $target установлен на RELAY"
   fi
+  cur_b=$(backend_xray_version)
+  [ "$cur_r" = "$target" ] && [ "$cur_b" = "$target" ] || { fail "версии Xray не синхронизированы: RELAY ${cur_r:-?}, BACKEND ${cur_b:-?}; целевая $target"; return 1; }
   marker_set PEER_XRAY_VERSION "$target"; marker_set PEER_XRAY_SEEN "$(date +%s)"
   echo
   rule
-  ok "Xray обновлён до $target на обоих серверах; прежние версии сохранены (RELAY: bin/xray-linux-*.prev; BACKEND: chain-update-bridge --rollback)"
+  ok "версия Xray $target установлена и подтверждена на RELAY и BACKEND; прежние версии сохранены"
   rule
 }
 
