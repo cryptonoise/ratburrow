@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.31"
+RB_VERSION="4.32"
 NAME="RatBurrow"
 
 set -u
@@ -659,10 +659,62 @@ ask_backend() {
   [ -n "${KEY_FILE:-}" ] || read_key
 }
 
+# ── JumpHost: временный путь RELAY → промежуточный сервер → BACKEND (ssh -W, тот же ключ и порт).
+# Нужен, когда BACKEND не отвечает RELAY напрямую (адрес RELAY забанен у BACKEND или наоборот), а с третьего сервера отвечает.
+# IP JumpHost держится только до конца запуска и в настройки не сохраняется.
+JUMP_IP=""
+JUMP_PORT=""   # пусто — тот же порт, что у BACKEND (задаётся переменной окружения JUMP_PORT=...)
+jump_port() {
+  local p="${JUMP_PORT:-$BACKEND_PORT}"
+  valid_port "$p" || p="$BACKEND_PORT"
+  printf '%s' "$p"
+}
+jump_proxy() {  # строка ProxyCommand для ssh; %h и %p подставляет сам ssh (адрес и порт BACKEND)
+  local k="${KEY_FILE//%/%%}" e="${TMPD:-/tmp}/jump.err"
+  e="${e//%/%%}"
+  # ошибки подключения к JumpHost пишутся в файл: при ControlPersist ssh их иначе не показывает
+  printf 'ssh -i %q -p %s -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -W %%h:%%p root@%s 2>>%q' \
+    "$k" "$(jump_port)" "$JUMP_IP" "$e"
+}
+# проверка SSH до BACKEND; stderr (с причиной отказа JumpHost впереди) — в $TMPD/ssh.err
+ssh_try() {
+  local rc
+  : > "$TMPD/jump.err"
+  ssh "${SSH_OPTS[@]}" -o BatchMode=yes "root@$BACKEND_IP" true >/dev/null 2>"$TMPD/ssh.err"
+  rc=$?
+  cat "$TMPD/jump.err" "$TMPD/ssh.err" 2>/dev/null | tr -d '\r' | grep -v '^Warning: Permanently added' > "$TMPD/ssh.all"
+  mv -f "$TMPD/ssh.all" "$TMPD/ssh.err"
+  return $rc
+}
+# сетевые ошибки (BACKEND не отвечает), а не отказ по ключу или смена ключа хоста
+ssh_net_error() {
+  echo "$1" | grep -qiE 'timed out|no route to host|network is unreachable|connection refused|connection reset|connection closed|kex_exchange_identification|banner exchange'
+}
+# предлагает JumpHost; 0 — IP задан, можно пробовать подключение заново
+jump_offer() {
+  local ip q="Попробовать JumpHost?"
+  [ -n "$JUMP_IP" ] && q="Попробовать другой JumpHost?"
+  confirm "$q" || return 1
+  while true; do
+    ask ip "Введите IP промежуточного сервера (Enter — отмена)" ""
+    [ -n "$ip" ] || return 1
+    if ! valid_ip "$ip"; then fail "неверный IP"; continue; fi
+    if [ "$ip" = "${BACKEND_IP:-}" ] || [ "$ip" = "${RELAY_IP:-}" ]; then
+      fail "JumpHost должен быть третьим сервером: не BACKEND и не этот RELAY"
+      continue
+    fi
+    break
+  done
+  JUMP_IP="$ip"
+  info "JumpHost: root@$JUMP_IP:$(jump_port), ключ тот же; до BACKEND через него (только на время этого запуска)"
+  return 0
+}
+
 ssh_opts() {
   SSH_OPTS=(-i "$KEY_FILE" -p "$BACKEND_PORT" -o IdentitiesOnly=yes
     -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=4
     -o ConnectTimeout=15 -o ControlMaster=auto -o "ControlPath=$TMPD/cm-%C" -o ControlPersist=1800)
+  [ -z "$JUMP_IP" ] || SSH_OPTS+=(-o "ProxyCommand=$(jump_proxy)")
 }
 
 LOCAL_BACKEND=0
@@ -675,26 +727,40 @@ rscript() {
 }
 
 ssh_connect() {
-  local err np
+  local err np n
   ssh_opts
   while true; do
-    if ssh "${SSH_OPTS[@]}" -o BatchMode=yes "root@$BACKEND_IP" true >/dev/null 2>"$TMPD/ssh.err"; then
+    if ssh_try; then
       ok "Установлено"
       ok "SSH: root@$BACKEND_IP:$BACKEND_PORT"
+      [ -z "$JUMP_IP" ] || ok "Путь: через JumpHost root@$JUMP_IP:$(jump_port) (временно, в настройки не сохраняется)"
       return 0
     fi
     err=$(cat "$TMPD/ssh.err")
     if echo "$err" | grep -q 'REMOTE HOST IDENTIFICATION HAS CHANGED'; then
-      warn "ключ хоста BACKEND изменился (сервер переустанавливали?)"
+      warn "ключ хоста ${JUMP_IP:+BACKEND или JumpHost }изменился (сервер переустанавливали?)"
       confirm "Удалить старую запись из known_hosts и продолжить?" n || die "подключение отменено"
       ssh-keygen -R "$BACKEND_IP" >/dev/null 2>&1 || true
       ssh-keygen -R "[$BACKEND_IP]:$BACKEND_PORT" >/dev/null 2>&1 || true
+      if [ -n "$JUMP_IP" ]; then
+        ssh-keygen -R "$JUMP_IP" >/dev/null 2>&1 || true
+        ssh-keygen -R "[$JUMP_IP]:$(jump_port)" >/dev/null 2>&1 || true
+      fi
     elif echo "$err" | grep -qi 'permission denied'; then
-      fail "BACKEND не принял ключ: его публичная часть должна быть в authorized_keys пользователя root на BACKEND"
+      if [ -n "$JUMP_IP" ]; then
+        fail "ключ не принят: его публичная часть должна быть в authorized_keys пользователя root и на BACKEND, и на JumpHost"
+      else
+        fail "BACKEND не принял ключ: его публичная часть должна быть в authorized_keys пользователя root на BACKEND"
+      fi
       confirm "Указать другой приватный ключ?" || die "без доступа по ключу к BACKEND продолжить нельзя"
       read_key
     else
-      fail "SSH не удался: $(echo "$err" | tail -n 1)"
+      n=1; [ -z "$JUMP_IP" ] || n=3
+      fail "SSH не удался: $(echo "$err" | grep -v '^$' | tail -n "$n" | paste -sd'|' | sed 's/|/ → /g')"
+      if ssh_net_error "$err" && jump_offer; then
+        ssh_opts
+        continue
+      fi
       confirm "Повторить?" || die "без SSH к BACKEND продолжить нельзя"
       ask np "SSH-порт BACKEND" "$BACKEND_PORT"
       valid_port "$np" && BACKEND_PORT="$np"
@@ -1045,13 +1111,14 @@ install_incident_log() {
 
 # SSH-ключ RELAY → BACKEND, который на BACKEND разрешает единственную команду — перезапуск моста (и ping для проверки ключа)
 setup_restart_key() {
-  local k=/root/.ssh/chain-restart b64
+  local k=/root/.ssh/chain-restart b64 px=()
   if [ "${LOCAL_BACKEND:-0}" = 1 ]; then echo "BACKEND на этом же сервере: ключ не нужен"; return 0; fi
+  [ -z "$JUMP_IP" ] || px=(-o "ProxyCommand=$(jump_proxy)")
   mkdir -p /root/.ssh && chmod 700 /root/.ssh
   [ -f "$k" ] || ssh-keygen -q -t ed25519 -N "" -C "chain-restart@$(hostname -s)" -f "$k" || return 1
   b64=$(base64 -w0 < "$k.pub") || return 1
   rscript "$TMPD/restart-key-install.sh" "$b64" || return 1
-  ssh -i "$k" -p "$BACKEND_PORT" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
+  ssh -i "$k" -p "$BACKEND_PORT" "${px[@]}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
     "root@$BACKEND_IP" ping 2>>"$LOG" | grep -q "ключ работает"
 }
 
@@ -1423,6 +1490,7 @@ run_install() {
   step_run "Сторож моста, keepalive HTTP/2, защита моста" rscript "$TMPD/watchdog-install.sh" "$TUNNEL_CONNECTIONS" || warn "сторож моста установлен не полностью (см. лог)"
   step_run "BACKEND: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" rscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти на BACKEND применены не полностью (см. лог)"
   step_run "SSH-ключ RELAY для перезапуска моста (разрешена только эта команда)" setup_restart_key || warn "ключ для перезапуска моста не настроен (см. лог): RELAY не сможет сам перезапустить мост"
+  [ -z "$JUMP_IP" ] || warn "RELAY не достучался до BACKEND напрямую: ключ проверен через JumpHost, а самостоятельный перезапуск моста с RELAY заработает, когда прямой SSH восстановится"
 
   # [11] проверка цепочки
   section "Проверка цепочки"
@@ -1922,12 +1990,17 @@ do_uninstall() {
       reach=1
     else
       ssh_opts
-      if ssh "${SSH_OPTS[@]}" -o BatchMode=yes "root@$BACKEND_IP" true >/dev/null 2>"$TMPD/ssh.err"; then
-        reach=1
-        ok "SSH: root@$BACKEND_IP:$BACKEND_PORT"
-      else
-        fail "BACKEND недоступен: $(tail -n1 "$TMPD/ssh.err")"
-      fi
+      while true; do
+        if ssh_try; then
+          reach=1
+          ok "SSH: root@$BACKEND_IP:$BACKEND_PORT"
+          [ -z "$JUMP_IP" ] || ok "Путь: через JumpHost root@$JUMP_IP:$(jump_port)"
+          break
+        fi
+        fail "BACKEND недоступен: $(grep -v '^$' "$TMPD/ssh.err" | tail -n "$([ -n "$JUMP_IP" ] && echo 2 || echo 1)" | paste -sd'|' | sed 's/|/ → /g')"
+        if ssh_net_error "$(cat "$TMPD/ssh.err")" && jump_offer; then ssh_opts; continue; fi
+        break
+      done
     fi
   fi
   # на RELAY удаляется только то, что установил скрипт
