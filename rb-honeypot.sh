@@ -2,7 +2,7 @@
 set -e
 
 # ============================================================
-#  Honeypot generator v.0.4
+#  Honeypot generator v.0.6
 #  Генерация случайного сайта-визитки + nginx + Let's Encrypt
 #
 #  Использование:
@@ -13,8 +13,10 @@ set -e
 #    HONEYPOT_DRYRUN=1       только сгенерировать файлы сайта
 #                            (без apt / nginx / certbot, root не нужен)
 #    HONEYPOT_WEBROOT=/path  каталог сайта (по умолчанию /var/www/honeypot)
+#    HONEYPOT_NO_EXTRAS=1    без надстройки (блог, обложки, форма, переименование классов)
 # ============================================================
 
+HP_VERSION="0.6"
 WEBROOT=""
 NGINX_AVAILABLE="/etc/nginx/sites-available"
 NGINX_ENABLED="/etc/nginx/sites-enabled"
@@ -35,7 +37,7 @@ DOMAIN="${1:-}"
 if [ -z "$DOMAIN" ]; then
     [[ -t 1 ]] && clear
     paint "$C_CYAN$C_BOLD" "╭────────────────────────────────────────────────────────────╮"
-    paint "$C_CYAN$C_BOLD" "│                 HONEYPOT GENERATOR v0.5                    │"
+    paint "$C_CYAN$C_BOLD" "│                 HONEYPOT GENERATOR v0.6                    │"
     paint "$C_CYAN$C_BOLD" "╰────────────────────────────────────────────────────────────╯"
     echo "  Генерация сайта • безопасная настройка nginx • HTTPS"
     echo
@@ -1619,6 +1621,709 @@ cat > "${WEBROOT}/${ASSETS}/${JS_NAME}" <<'JS'
   });
 })();
 JS
+
+# ---------- надстройка: блог с отложенными записями, обложки, форма, манифест, имена классов ----------
+SITE_DIR="${WEBROOT}/.site"
+mkdir -p "$SITE_DIR"
+printf '%s\n' "$SEED" > "$SITE_DIR/seed"
+_ind="${T_INDUSTRY//\\/}"; _ind="${_ind//\"/}"
+printf '{"seed":"%s","tkey":"%s","iso":"%s","country":"%s","date_style":"%s","industry":"%s","hp_version":"%s"}\n' \
+    "$SEED" "$T_KEY" "$ISO" "$COUNTRY" "$DATE_STYLE" "$_ind" "$HP_VERSION" > "$SITE_DIR/meta.json"
+if [ "${HONEYPOT_NO_EXTRAS:-0}" != "1" ] && command -v python3 >/dev/null 2>&1; then
+    cat > "$SITE_DIR/site.py" <<'RB_SITE_PY_EOF'
+#!/usr/bin/env python3
+# Движок «живого» сайта (часть rb-honeypot.sh).
+#   site.py build   КАТАЛОГ_САЙТА   — достраивает сайт, созданный генератором (блог, обложки, форма, манифест, имена классов)
+#   site.py publish КАТАЛОГ_САЙТА   — выкладывает записи, дата которых наступила; обновляет список, ленту, карту сайта, год в подвале
+#   site.py warm    КАТАЛОГ_САЙТА   — одно-три обращения к собственному сайту (как обычный посетитель)
+# Записи блога — чистая функция от сида и номера: расписание, названия и тексты воспроизводятся без файла-очереди.
+import datetime, hashlib, html as H, json, os, random, re, socket, ssl, struct, sys, time, zlib
+
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+SECTION_NAMES = [("insights", "Insights"), ("news", "News"), ("journal", "Journal"), ("blog", "Blog"), ("articles", "Articles")]
+
+
+# ───────────────────────── файлы ─────────────────────────
+def rd(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def wr(p, s, mtime=None):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    mode = "wb" if isinstance(s, bytes) else "w"
+    t = p + ".tmp"
+    with open(t, mode, **({} if mode == "wb" else {"encoding": "utf-8"})) as f:
+        f.write(s)
+    os.chmod(t, 0o644)
+    os.replace(t, p)
+    if mtime is not None:
+        os.utime(p, (mtime, mtime))
+
+
+def today():
+    t = os.environ.get("RB_TODAY")   # для проверок: подмена текущей даты
+    return datetime.date.fromisoformat(t) if t else datetime.datetime.now(datetime.timezone.utc).date()
+
+
+def ts(d, rng=None):
+    h = rng.randint(7, 17) if rng else 10
+    m = rng.randint(0, 59) if rng else 0
+    return time.mktime(datetime.datetime(d.year, d.month, d.day, h, m).timetuple())
+
+
+def fdate(d, style):
+    return "%s %d, %d" % (MONTHS[d.month - 1], d.day, d.year) if style == "mdy" else "%d %s %d" % (d.day, MONTHS[d.month - 1], d.year)
+
+
+def esc(s):
+    return H.escape(s, quote=True)
+
+
+def slugify(s):
+    s = re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+    return s[:64].rstrip("-")
+
+
+# ───────────────────────── PNG без внешних библиотек ─────────────────────────
+def png(w, h, rows):
+    raw = b"".join(b"\x01" + r[:3] + bytes((r[i] - r[i - 3]) & 255 for i in range(3, len(r))) for r in rows)   # фильтр Sub
+
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+
+
+def hsl(h, s, l):
+    r, g, b = colorsys.hls_to_rgb((h % 360) / 360.0, max(0, min(1, l)), max(0, min(1, s)))
+    return (r * 255, g * 255, b * 255)
+
+
+import colorsys  # noqa: E402
+
+
+def cover(w, h, pal, rng, grain=2):
+    """Абстрактная обложка: градиент из палитры сайта, несколько полупрозрачных фигур, плёночное зерно."""
+    c1, c2, c3 = pal
+    ang = rng.uniform(0.2, 1.3)
+    ca, sa = ang, 1 - ang / 1.5
+    px = []
+    norm = (w * ca + h * sa) or 1
+    for y in range(h):
+        row = []
+        for x in range(w):
+            t = (x * ca + y * sa) / norm
+            row.append((c1[0] + (c2[0] - c1[0]) * t, c1[1] + (c2[1] - c1[1]) * t, c1[2] + (c2[2] - c1[2]) * t))
+        px.append(row)
+    for _ in range(rng.randint(3, 5)):
+        col = c3 if rng.random() < 0.5 else c2
+        a = rng.uniform(0.10, 0.28)
+        cx, cy, r = rng.randint(0, w), rng.randint(0, h), rng.randint(h // 5, h // 2)
+        if rng.random() < 0.6:
+            for y in range(max(0, cy - r), min(h, cy + r)):
+                dx = int((r * r - (y - cy) ** 2) ** 0.5)
+                for x in range(max(0, cx - dx), min(w, cx + dx)):
+                    p = px[y][x]
+                    px[y][x] = (p[0] + (col[0] - p[0]) * a, p[1] + (col[1] - p[1]) * a, p[2] + (col[2] - p[2]) * a)
+        else:
+            rw, rh = r, int(r * rng.uniform(0.5, 1.2))
+            for y in range(max(0, cy - rh), min(h, cy + rh)):
+                for x in range(max(0, cx - rw), min(w, cx + rw)):
+                    p = px[y][x]
+                    px[y][x] = (p[0] + (col[0] - p[0]) * a, p[1] + (col[1] - p[1]) * a, p[2] + (col[2] - p[2]) * a)
+    noise = os.urandom(w * h)
+    rows, k, span = [], 0, 2 * grain + 1
+    for y in range(h):
+        out = bytearray(w * 3)
+        i = 0
+        for x in range(w):
+            n = (noise[k] % span) - grain
+            k += 1
+            p = px[y][x]
+            for ch in p:
+                v = int(ch) + n
+                out[i] = 0 if v < 0 else 255 if v > 255 else v
+                i += 1
+        rows.append(bytes(out))
+    return png(w, h, rows)
+
+
+def icon_png(size, bg, fg):
+    rows = []
+    c = size / 2.0
+    for y in range(size):
+        out = bytearray()
+        for x in range(size):
+            d = abs(x - c) + abs(y - c)
+            col = fg if d < size * 0.30 else bg
+            out += bytes(int(v) for v in col)
+        rows.append(bytes(out))
+    return png(size, size, rows)
+
+
+# ───────────────────────── параметры сайта ─────────────────────────
+def read_params(root):
+    ix = rd(root + "/index.html")
+    meta = json.load(open(root + "/.site/meta.json", encoding="utf-8"))
+    p = dict(meta)
+    p["lang"] = re.search(r'<html lang="([^"]+)"', ix).group(1)
+    p["domain"] = re.search(r'<link rel="canonical" href="https://([^/"]+)/', ix).group(1)
+    p["company"] = H.unescape(re.search(r'og:site_name" content="([^"]*)"', ix).group(1))
+    ld = json.loads(re.search(r'<script type="application/ld\+json">\s*(\{.*?\})\s*</script>', ix, re.S).group(1))
+    p["email"] = ld.get("email", "")
+    p["phone"] = ld.get("telephone", "")
+    a = ld.get("address", {})
+    p["street"], p["city"], p["post"] = a.get("streetAddress", ""), a.get("addressLocality", ""), a.get("postalCode", "")
+    p["founded"] = int(ld.get("foundingDate", "2015"))
+    sv = re.search(r'id="services".*?(?=<section)', ix, re.S).group(0)
+    p["services"] = [H.unescape(x) for x in re.findall(r"<article class=\"card\">.*?<h3>(.*?)</h3>", sv, re.S)] or ["our services"]
+    m = re.search(r'<link rel="stylesheet" href="/([^/"]+)/([^"]+)"', ix)
+    p["assets"], p["css"] = m.group(1), m.group(2)
+    m = re.search(r'<script src="/[^/"]+/([^"]+)"', ix)
+    p["js"] = m.group(1) if m else "main.js"
+    f = re.search(r'<footer.*?<span>(.*?)</span>', ix, re.S)
+    p["foot"] = f.group(1) if f else ""
+    css = rd("%s/%s/%s" % (root, p["assets"], p["css"]))
+
+    def col(name):
+        mm = re.search(r"--%s:hsl\((\d+),(\d+)%%?,(\d+)%%?\)" % name, css)
+        return hsl(int(mm.group(1)), int(mm.group(2)) / 100.0, int(mm.group(3)) / 100.0) if mm else (120, 120, 120)
+
+    p["pal"] = [col("bg2"), col("accent"), col("accent2")]
+    p["dark"] = "color-scheme:dark" in css
+    return p
+
+
+# ───────────────────────── записи блога ─────────────────────────
+PATTERNS = [
+    "A practical guide to {l}", "{S}: what to prepare before the first call", "How to compare quotes for {l}",
+    "Questions clients ask us about {l}", "Common mistakes in {l}, and how to avoid them", "Planning {l} around real deadlines",
+    "What a good brief for {l} looks like", "{S}: how long should it take?", "Five things we check before starting {l}",
+    "Keeping {l} on budget", "Checklist: getting ready for {l}", "Why we put {l} in writing",
+]
+INTROS = [
+    "Clients often ask us how to approach {l}, so we have put our usual answer in one place.",
+    "At {c}, {l} is one of the topics we are asked about most, and the questions are usually similar.",
+    "Whether {l} is new to you or something you do every year, a little preparation saves time later.",
+    "This note is for anyone in {city} weighing up {l} and wondering where to begin.",
+    "Over the years we have seen what makes {l} go smoothly and what does not. Here is a short summary.",
+    "People rarely regret spending an hour on planning before {l}. This is what we would cover in that hour.",
+]
+SECTIONS = [
+    ("Start with the outcome", ["Before anything is scheduled, we ask what a good result looks like for you. For {l} that usually means a short list of things that must be true when the work is finished, and a shorter list of things that would be nice to have.",
+                                "It helps to write the outcome down in a sentence or two. If two people on your side describe it differently, it is better to find out now than at the end."]),
+    ("Agree the scope in writing", ["A one-page summary of what is included, what is not, and who does what removes most misunderstandings. We send one for every piece of {l} we take on.",
+                                    "Scope can change, and that is fine, as long as the change is written down and the effect on price and timing is clear to both sides."]),
+    ("Be realistic about timing", ["Good work takes the time it takes. We would rather give you an honest range for {l} than a date we cannot keep, and we update it as soon as something moves.",
+                                   "Allow time on your side as well: feedback, approvals and holidays are the most common reasons a schedule slips."]),
+    ("Decide who signs things off", ["Name one person who can say yes. Projects stall when feedback arrives from five directions and nobody has the final word.",
+                                     "If several people need to be consulted, agree the order and a deadline for replies at the start."]),
+    ("Gather what we need early", ["Most delays come from missing information rather than from the work itself. A short list of documents, access and contacts at the start makes a noticeable difference.",
+                                   "If you are unsure whether something is relevant, send it anyway. It is easier for us to set material aside than to chase it later."]),
+    ("Budget for the unexpected", ["Even careful plans meet surprises. We suggest keeping a modest margin for {l}, and we tell you early if we think it will be needed.",
+                                   "A fixed price is useful when the scope is clear. When it is not, a capped estimate with regular updates is usually fairer to both sides."]),
+    ("Keep communication simple", ["One thread, one contact, short updates. We prefer a brief message every week over a long report at the end.",
+                                   "Tell us how you like to be contacted and when. A quick call often settles what would take a dozen messages."]),
+    ("Review as you go", ["Looking at work in progress is far cheaper than changing finished work. For {l} we share early drafts and ask for plain reactions.",
+                          "Do not worry about being polite. Specific, honest comments help us more than general approval."]),
+    ("Plan for what happens afterwards", ["The end of the project is not the end of the story. We leave you with notes on what was done and why, so that the next person can pick it up.",
+                                          "It is worth deciding at the start who looks after the result once the work is delivered."]),
+    ("Ask for references", ["Any firm offering {l} should be happy to put you in touch with people who have used it. Ask what went well and what they would change.",
+                            "Small details tell you a lot: whether invoices matched quotes, whether questions were answered promptly, and whether problems were raised early."]),
+    ("Look at the whole picture", ["The cheapest quote is not always the lowest cost. Think about rework, your own time and the risk of having to start again.",
+                                   "We are glad to talk through the options for {l} with you, including the ones that do not involve us."]),
+    ("Know when to ask for a second opinion", ["If something does not feel right, say so. A second opinion on {l} costs little and can save a great deal.",
+                                               "We are comfortable being asked to explain our reasoning, and we would be concerned about any supplier who is not."]),
+]
+CLOSINGS = [
+    "If you would like to talk this through, write to us at {e} or call {ph}. We are happy to give a straight answer, even if the answer is that you do not need us.",
+    "Questions about {l}? Email {e} or call {ph} and we will be glad to help.",
+    "We are always happy to talk about {l}. You can reach us at {e} or on {ph}.",
+]
+
+
+def lower_first(s):
+    return s if (len(s) > 1 and s[1].isupper()) or s.isupper() else s[:1].lower() + s[1:]
+
+
+def posts_until(p, upto):
+    first = datetime.date.fromisoformat(p["first"])
+    sched = random.Random("%s:sched" % p["seed"])
+    combos = [(a, b) for a in range(len(PATTERNS)) for b in range(len(p["services"]))]
+    random.Random("%s:combo" % p["seed"]).shuffle(combos)
+    out, d, i = [], first, 0
+    while d <= upto and i < 400:
+        a, b = combos[i % len(combos)]
+        s = p["services"][b]
+        title = PATTERNS[a].format(l=lower_first(s), S=s)
+        if i >= len(combos):
+            title += " (%d update)" % (d.year)
+        out.append({"i": i, "date": d, "title": title, "svc": s, "slug": slugify(title)})
+        d += datetime.timedelta(days=sched.randint(30, 80))
+        i += 1
+    return out
+
+
+def post_body(p, po):
+    r = random.Random("%s:post:%d" % (p["seed"], po["i"]))
+    l = lower_first(po["svc"])
+    f = dict(l=l, c=p["company"], city=p["city"], e=p["email"], ph=p["phone"])
+    intro = r.choice(INTROS).format(**f)
+    secs = r.sample(SECTIONS, 3)
+    parts = ["<p>%s</p>" % esc(intro)]
+    for h2, paras in secs:
+        parts.append("<h2>%s</h2>" % esc(h2))
+        for t in paras:
+            parts.append("<p>%s</p>" % esc(t.format(**f)))
+    parts.append("<p>%s</p>" % esc(r.choice(CLOSINGS).format(**f)))
+    return "\n".join(parts), intro
+
+
+# ───────────────────────── переименование классов ─────────────────────────
+KEEP = {"js", "in", "open"}
+SYN = {"site-header": ["masthead", "top-bar", "page-head"], "nav": ["menu", "main-nav", "navbar"], "wrap": ["container", "inner", "shell"],
+       "hero": ["intro", "banner", "lead-block"], "card": ["tile", "item", "panel"], "cards": ["tiles", "items", "panels"],
+       "section": ["block", "part", "area"], "btn": ["button", "cta", "action"], "brand": ["logo", "site-name", "identity"],
+       "site-footer": ["page-foot", "footer-bar", "colophon"], "eyebrow": ["kicker", "overline", "tag"], "lead": ["standfirst", "summary", "teaser"]}
+PREFIXES = ["ui", "c", "bx", "lp", "ds", "kt", "w", "sx", "pg"]
+NEW_CLASSES = ["ins-grid", "ins-card", "ins-cover", "ins-meta", "ins-more", "ins-head", "frm", "frm-row", "frm-note", "portal-box", "post-cover", "post-meta", "post-nav", "prose"]
+
+
+def class_names(html_texts, css):
+    names = set()
+    for t in html_texts:
+        for v in re.findall(r'class="([^"]*)"', t):
+            names.update(v.split())
+    for m in iter_css_classes(css):
+        names.add(m.group(1))
+    return {n for n in names if n and n not in KEEP}
+
+
+CSS_TOK = re.compile(r"/\*.*?\*/|url\(\s*(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\.(-?[_a-zA-Z][_a-zA-Z0-9-]*)", re.S)
+
+
+def iter_css_classes(css):
+    for m in CSS_TOK.finditer(css):
+        if m.group(1):
+            yield m
+
+
+def make_map(names, rng):
+    scheme = rng.choice(["prefix", "syn", "hash"])
+    pfx = rng.choice(PREFIXES)
+    used, out = set(), {}
+    for n in sorted(names):
+        if scheme == "prefix":
+            c = "%s-%s" % (pfx, n)
+        elif scheme == "syn":
+            c = rng.choice(SYN[n]) if n in SYN else "%s-%s" % (pfx, n)
+        else:
+            c = "%s_%s" % (n, "".join(rng.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(5)))
+        while c in used:
+            c += "x"
+        used.add(c)
+        out[n] = c
+    return out
+
+
+def rn_html(t, m):
+    return re.sub(r'class="([^"]*)"', lambda x: 'class="%s"' % " ".join(m.get(c, c) for c in x.group(1).split()), t)
+
+
+def rn_css(t, m):
+    def f(x):
+        if x.group(1) is None:
+            return x.group(0)
+        return "." + m.get(x.group(1), x.group(1))
+    return CSS_TOK.sub(f, t)
+
+
+def rn_js(t, m):
+    return re.sub(r"(['\"])(\.?)([A-Za-z_][\w-]*)\1", lambda x: x.group(1) + x.group(2) + m.get(x.group(3), x.group(3)) + x.group(1) if x.group(3) in m else x.group(0), t)
+
+
+# ───────────────────────── шаблоны (канонические имена классов) ─────────────────────────
+CSS_ADD = """
+/* insights, forms */
+.ins-head{max-width:none;display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:12px 24px}
+.ins-grid{display:grid;gap:22px;grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
+.ins-card{display:block;padding:0 0 22px;border-radius:var(--radius);background:var(--surface);border:1px solid var(--border);overflow:hidden;transition:transform .25s,box-shadow .25s}
+.card-shadow .ins-card{border-color:transparent;box-shadow:var(--shadow)}
+.card-outline .ins-card{background:transparent;border-color:var(--border-strong)}
+.card-glass .ins-card{background:var(--glass)}
+.ins-card h3{margin:0 22px .4em;font-size:1.1rem}
+.ins-card h3 a{color:var(--text)}
+.ins-card h3 a:hover{color:var(--accent);text-decoration:none}
+.ins-card p{margin:0 22px;color:var(--muted);font-size:.95rem}
+.ins-card .ins-meta{margin:14px 22px 6px}
+.ins-cover{display:block;width:100%;height:auto;aspect-ratio:16/9;object-fit:cover;background:var(--bg2)}
+.ins-meta,.post-meta{font-size:.82rem;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+.ins-more{margin-top:26px}
+.post-cover{display:block;width:100%;height:auto;aspect-ratio:16/9;object-fit:cover;border-radius:calc(var(--radius) / 2);margin:0 0 28px;background:var(--bg2)}
+.prose h2+p,.prose h1+p{margin-top:.2em}
+.post-nav{margin-top:40px;padding-top:20px;border-top:1px solid var(--border)}
+.frm{display:grid;gap:14px;max-width:640px;margin-top:40px}
+.frm label{display:grid;gap:6px;font-size:.9rem;color:var(--muted)}
+.frm input,.frm textarea{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--border-strong);border-radius:var(--btn-radius);padding:.7em .9em;width:100%}
+.frm input:focus,.frm textarea:focus{outline:2px solid var(--accent);outline-offset:1px}
+.frm textarea{min-height:130px;resize:vertical}
+.frm-row{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.frm button{justify-self:start;cursor:pointer;font-family:inherit}
+.frm-note{font-size:.82rem;color:var(--muted);margin:0}
+.portal-box{max-width:420px;margin:0 auto;padding:72px 24px}
+@media print{.site-header,.site-footer,.nav-toggle,.frm{display:none}body{background:#fff;color:#000}body::before{display:none}.js .reveal{opacity:1;transform:none}}
+"""
+
+
+def card_html(p, po, base=""):
+    img = '<a href="%(u)s"><img class="ins-cover" src="%(img)s" alt="" width="480" height="270" loading="lazy" decoding="async"></a>' % {
+        "u": "/%s/%s.html" % (p["sec"], po["slug"]), "img": "/%s/img/%s.png" % (p["assets"], po["cv"])}
+    return ('<article class="ins-card">%s<p class="ins-meta"><time datetime="%s">%s</time></p><h3><a href="/%s/%s.html">%s</a></h3><p>%s</p></article>'
+            % (img, po["date"].isoformat(), esc(fdate(po["date"], p["date_style"])), p["sec"], po["slug"], esc(po["title"]), esc(po["intro"])))
+
+
+def home_block(p, ps):
+    cards = "\n".join(card_html(p, x) for x in reversed(ps[-3:]))
+    return ('<section class="section reveal">\n<div class="wrap">\n<div class="section-head ins-head"><h2>%s</h2><a href="/%s/">All %s</a></div>\n'
+            '<div class="ins-grid">\n%s\n</div>\n</div>\n</section>' % (esc(p["sec_label"]), p["sec"], esc(p["sec_label"].lower()), cards))
+
+
+def chrome(root):
+    t = rd(root + "/privacy.html")
+    a = t.index('<main id="main">') + len('<main id="main">')
+    b = t.index("</main>")
+    return t[:a], t[b:]
+
+
+def set_head(head, p, title, desc, path, robots="index, follow", img=None, article=None):
+    url = "https://%s%s" % (p["domain"], path)
+    head = re.sub(r"<title>.*?</title>", lambda m: "<title>%s</title>" % esc(title), head, count=1, flags=re.S)
+    for pat, val in ((r'(<meta name="description" content=")[^"]*(")', desc), (r'(<meta name="robots" content=")[^"]*(")', robots),
+                     (r'(<link rel="canonical" href=")[^"]*(")', url), (r'(<meta property="og:title" content=")[^"]*(")', title),
+                     (r'(<meta property="og:description" content=")[^"]*(")', desc), (r'(<meta property="og:url" content=")[^"]*(")', url),
+                     (r'(<meta name="twitter:title" content=")[^"]*(")', title), (r'(<meta name="twitter:description" content=")[^"]*(")', desc)):
+        head = re.sub(pat, lambda m: m.group(1) + esc(val) + m.group(2), head, count=1)
+    if article:
+        head = head.replace('og:type" content="website"', 'og:type" content="article"')
+        head = head.replace("</head>", '<meta property="article:published_time" content="%s">\n</head>' % article)
+    if img:
+        head = re.sub(r'<meta name="twitter:card" content="[^"]*">', '<meta name="twitter:card" content="summary_large_image">', head)
+        head = head.replace("</head>", '<meta property="og:image" content="https://%s%s">\n<meta name="twitter:image" content="https://%s%s">\n</head>' % (p["domain"], img, p["domain"], img))
+    return head
+
+
+def mp(p):
+    return json.load(open(p["root"] + "/.site/classes.json", encoding="utf-8"))
+
+
+def page(p, title, desc, path, body, **kw):
+    head, tail = chrome(p["root"])
+    return set_head(head, p, title, desc, path, **kw) + "\n" + rn_html(body, p["map"]) + "\n" + tail
+
+
+# ───────────────────────── публикация ─────────────────────────
+def prepare(root):
+    p = json.load(open(root + "/.site/site.json", encoding="utf-8"))
+    p["root"] = root
+    p["map"] = mp(p)
+    return p
+
+
+def decorate(p, ps):
+    for po in ps:
+        po["cv"] = hashlib.md5(("%s:cv:%d" % (p["seed"], po["i"])).encode()).hexdigest()[:10]
+        po["body"], po["intro"] = post_body(p, po)
+    return ps
+
+
+def sitemap(p, ps, lastmod):
+    urls = [("/", lastmod, "monthly", "1.0"), ("/%s/" % p["sec"], ps[-1]["date"].isoformat() if ps else lastmod, "monthly", "0.7"), ("/privacy.html", lastmod, "yearly", "0.3")]
+    urls += [("/%s/%s.html" % (p["sec"], x["slug"]), x["date"].isoformat(), "yearly", "0.5") for x in reversed(ps)]
+    body = "".join("  <url>\n    <loc>https://%s%s</loc>\n    <lastmod>%s</lastmod>\n    <changefreq>%s</changefreq>\n    <priority>%s</priority>\n  </url>\n" % (p["domain"], u, lm, cf, pr) for u, lm, cf, pr in urls)
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n%s</urlset>\n' % body
+
+
+def feed(p, ps):
+    items = "".join("<item><title>%s</title><link>https://%s/%s/%s.html</link><guid>https://%s/%s/%s.html</guid><pubDate>%s</pubDate><description>%s</description></item>\n" % (
+        esc(x["title"]), p["domain"], p["sec"], x["slug"], p["domain"], p["sec"], x["slug"], x["date"].strftime("%a, %d %b %Y 09:00:00 +0000"), esc(x["intro"])) for x in reversed(ps[-10:]))
+    last = ps[-1]["date"].strftime("%a, %d %b %Y 09:00:00 +0000") if ps else ""
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>%s</title><link>https://%s/</link><description>%s</description><language>%s</language><lastBuildDate>%s</lastBuildDate>\n%s</channel></rss>\n'
+            % (esc(p["company"] + " — " + p["sec_label"]), p["domain"], esc(p["company"] + " " + p["sec_label"].lower()), p["lang"].lower(), last, items))
+
+
+def write_post(p, po, ps_all):
+    root = p["root"]
+    path = "/%s/%s.html" % (p["sec"], po["slug"])
+    prev = [x for x in ps_all if x["i"] < po["i"]]
+    nav = '<p class="post-nav"><a href="/%s/">&larr; All %s</a></p>' % (p["sec"], esc(p["sec_label"].lower()))
+    body = ('<article class="prose">\n<p class="post-meta"><time datetime="%s">%s</time></p>\n<h1>%s</h1>\n'
+            '<img class="post-cover" src="/%s/img/%s.png" alt="" width="480" height="270" decoding="async">\n%s\n%s\n</article>' % (
+                po["date"].isoformat(), esc(fdate(po["date"], p["date_style"])), esc(po["title"]), p["assets"], po["cv"], po["body"], nav))
+    desc = po["intro"]
+    wr(root + path, page(p, "%s | %s" % (po["title"], p["company"]), desc, path, body, img="/%s/img/%s.png" % (p["assets"], po["cv"]), article=po["date"].isoformat()),
+       ts(po["date"], random.Random("m%s%d" % (p["seed"], po["i"]))))
+    img = root + "/%s/img/%s.png" % (p["assets"], po["cv"])
+    if not os.path.exists(img):
+        wr(img, cover(480, 270, p["pal"], random.Random("%s:img:%d" % (p["seed"], po["i"]))), ts(po["date"], random.Random("i%d" % po["i"])))
+
+
+def publish(root, force=False):
+    p = prepare(root)
+    now = today()
+    ps = decorate(p, posts_until(p, now))
+    st_path = root + "/.site/state.json"
+    try:
+        st = json.load(open(st_path))
+    except (OSError, ValueError):
+        st = {}
+    year_stale = st.get("year") != now.year
+    if not force and st.get("n") == len(ps) and not year_stale:
+        return 0
+    for po in ps:
+        if not os.path.exists(root + "/%s/%s.html" % (p["sec"], po["slug"])):
+            write_post(p, po, ps)
+    lm = max(p["lastmod"], ps[-1]["date"].isoformat()) if ps else p["lastmod"]
+    # список
+    items = "\n".join(card_html(p, x) for x in reversed(ps))
+    body = ('<section class="section">\n<div class="wrap">\n<div class="section-head"><h1>%s</h1><p class="sub">Notes from the team at %s on how we work and what we have learned.</p></div>\n<div class="ins-grid">\n%s\n</div>\n</div>\n</section>'
+            % (esc(p["sec_label"]), esc(p["company"]), items))
+    head, tail = chrome(root)
+    head = head.replace('<main id="main">', '<main id="main">')
+    wr(root + "/%s/index.html" % p["sec"], set_head(head, p, "%s | %s" % (p["sec_label"], p["company"]), "Notes from the team at %s." % p["company"], "/%s/" % p["sec"]) + "\n" + rn_html(body, p["map"]) + "\n" + tail,
+       ts(ps[-1]["date"] if ps else now))
+    wr(root + "/feed.xml", feed(p, ps), ts(ps[-1]["date"] if ps else now))
+    wr(root + "/sitemap.xml", sitemap(p, ps, lm), ts(ps[-1]["date"] if ps else now))
+    # главная: блок «последние записи», год в подвале
+    try:
+        ix = rd(root + "/index.html")
+        blk = "<!--rb:latest-->\n%s\n<!--/rb:latest-->" % rn_html(home_block(p, ps), p["map"]) if ps else "<!--rb:latest--><!--/rb:latest-->"
+        ix2 = re.sub(r"<!--rb:latest-->.*?<!--/rb:latest-->", lambda m: blk, ix, flags=re.S)
+        if ix2 != ix:
+            wr(root + "/index.html", ix2)
+    except OSError:
+        pass
+    if year_stale:
+        for dp, dn, fn in os.walk(root):
+            dn[:] = [d for d in dn if not d.startswith(".")]
+            for f in fn:
+                if f.endswith(".html"):
+                    fp = os.path.join(dp, f)
+                    t = rd(fp)
+                    t2 = re.sub(r"(&copy; (?:\d{4}(?:–|&ndash;|-))?)\d{4}", lambda m: m.group(1) + str(now.year), t, count=1)
+                    if t2 != t:
+                        wr(fp, t2, os.stat(fp).st_mtime)
+    json.dump({"n": len(ps), "year": now.year, "lastmod": lm}, open(st_path, "w"))
+    return len(ps)
+
+
+# ───────────────────────── сборка ─────────────────────────
+def build(root):
+    meta = json.load(open(root + "/.site/meta.json", encoding="utf-8"))
+    p = read_params(root)
+    rng = random.Random("%s:enh" % p["seed"])
+    now = today()
+    p["sec"], p["sec_label"] = rng.choice(SECTION_NAMES)
+    p["built"] = now.isoformat()
+    first = now - datetime.timedelta(days=rng.randint(750, 1000))
+    first = max(first, datetime.date(p["founded"], 1, 1) + datetime.timedelta(days=60))
+    if (now - first).days < 120:
+        first = now - datetime.timedelta(days=120)
+    p["first"] = first.isoformat()
+    sm = rd(root + "/sitemap.xml")
+    p["lastmod"] = re.search(r"<lastmod>([^<]+)</lastmod>", sm).group(1)
+    p["root"] = root
+    A, dom = p["assets"], p["domain"]
+    os.makedirs("%s/%s/img" % (root, A), exist_ok=True)
+
+    # главная и общие части страниц
+    ix, pv, nf = rd(root + "/index.html"), rd(root + "/privacy.html"), rd(root + "/404.html")
+    extras = ['<link rel="manifest" href="/site.webmanifest">', '<link rel="apple-touch-icon" href="/apple-touch-icon.png">',
+              '<link rel="alternate" type="application/rss+xml" title="%s" href="/feed.xml">' % esc(p["company"] + " — " + p["sec_label"])]
+    foot_links = ['<a href="/%s/">%s</a>' % (p["sec"], p["sec_label"])]
+    pages_extra = []
+    if p["iso"] == "DE":
+        foot_links.append('<a href="/impressum.html">Impressum</a>')
+    if p["tkey"] in ("software", "accounting"):
+        foot_links.append('<a href="/portal/">%s</a>' % ("Client portal" if p["tkey"] == "software" else "Client login"))
+
+    def dress(t):
+        t = t.replace('<a class="btn btn-sm"', '<a href="/%s/">%s</a>\n<a class="btn btn-sm"' % (p["sec"], p["sec_label"]), 1)
+        t = t.replace('<span><a href="/privacy.html">Privacy policy</a></span>', "<span>%s</span>" % " &middot; ".join(foot_links + ['<a href="/privacy.html">Privacy policy</a>']), 1)
+        if p["iso"] in ("GB", "IE"):
+            t = re.sub(r"(<footer.*?<span>)(.*?)(</span>)", lambda m: m.group(1) + m.group(2) + " Registered office: %s, %s." % (p["street"], p["city"]) + m.group(3), t, count=1, flags=re.S)
+        return t.replace("</head>", "\n".join(extras) + "\n</head>", 1)
+
+    ix, pv, nf = dress(ix), dress(pv), dress(nf)
+    ix = ix.replace('<meta name="twitter:card" content="summary">', '<meta name="twitter:card" content="summary_large_image">')
+    ix = ix.replace("</head>", '<meta property="og:image" content="https://%s/%s/img/og.png">\n<meta name="twitter:image" content="https://%s/%s/img/og.png">\n</head>' % (dom, A, dom, A), 1)
+    form = ('<form class="frm" method="post" action="/contact/send">\n<div class="frm-row"><label>Name<input type="text" name="name" autocomplete="name" required></label>'
+            '<label>Email<input type="email" name="email" autocomplete="email" required></label></div>\n<label>Message<textarea name="message" required></textarea></label>\n'
+            '<button class="btn" type="submit">Send message</button>\n<p class="frm-note">We use your details only to reply to your message. See our <a href="/privacy.html">privacy policy</a>.</p>\n</form>')
+    k = ix.find('id="contact"')
+    tail_i = ix.find("</div>\n</div>\n</section>", k)
+    if k > 0 and tail_i > 0:
+        ix = ix[:tail_i] + "</div>\n" + form + "\n</div>\n</section>" + ix[tail_i + len("</div>\n</div>\n</section>"):]
+    ix = ix.replace('<section id="contact"', "<!--rb:latest--><!--/rb:latest-->\n<section id=\"contact\"", 1)
+
+    # служебные страницы (канонические имена классов, переименование ниже)
+    def small(title, h1, text, code=None, robots="noindex"):
+        return ('<section class="err">\n%s<h1>%s</h1>\n<p class="sub">%s</p>\n<p><a class="btn" href="/">Back to the home page</a></p>\n</section>' % (code or "", esc(h1), esc(text)), title, robots)
+
+    chrome_src = (pv.split('<main id="main">')[0] + '<main id="main">', "</main>" + pv.split("</main>", 1)[1])
+
+    def mk(path, title, body, robots="noindex", desc=""):
+        h = set_head(chrome_src[0], p, "%s | %s" % (title, p["company"]), desc or title, "/" + path.lstrip("/"), robots=robots)
+        return h + "\n" + body + "\n" + chrome_src[1]
+
+    sent = mk("sent.html", "Message sent", '<section class="err">\n<h1>Thank you</h1>\n<p class="sub">Your message has been sent. We aim to reply within one working day.</p>\n<p><a class="btn" href="/">Back to the home page</a></p>\n</section>')
+    pages_extra.append(("sent.html", sent))
+    if p["iso"] == "DE":
+        name = rng.choice(["Anna", "Lukas", "Julia", "Jonas", "Katrin", "Markus"]) + " " + rng.choice(["Brandt", "Keller", "Vogel", "Lehmann", "Schreiber", "Winter"])
+        imp = ('<article class="prose">\n<h1>Impressum</h1>\n<h2>Angaben gemäß § 5 DDG</h2>\n<p>%s<br>%s<br>%s %s<br>Germany</p>\n<h2>Vertreten durch</h2>\n<p>%s, Geschäftsführung</p>\n'
+               '<h2>Kontakt</h2>\n<p>Telefon: %s<br>E-Mail: <a href="mailto:%s">%s</a></p>\n<h2>Verantwortlich für den Inhalt</h2>\n<p>%s, Anschrift wie oben.</p>\n</article>'
+               % (esc(p["company"]), esc(p["street"]), esc(p["post"]), esc(p["city"]), esc(name), esc(p["phone"]), esc(p["email"]), esc(p["email"]), esc(name)))
+        pages_extra.append(("impressum.html", mk("impressum.html", "Impressum", imp, robots="index, follow")))
+    if p["tkey"] in ("software", "accounting"):
+        lab = "Client portal" if p["tkey"] == "software" else "Client login"
+        pt = ('<section class="portal-box">\n<h1>%s</h1>\n<form class="frm" method="post" action="/portal/auth">\n<label>Email<input type="email" name="email" autocomplete="username" required></label>\n'
+              '<label>Password<input type="password" name="password" autocomplete="current-password" required></label>\n<button class="btn" type="submit">Sign in</button>\n'
+              '<p class="frm-note">Access is limited to existing clients. Contact us if you need an account.</p>\n</form>\n</section>' % lab)
+        pages_extra.append(("portal/index.html", mk("portal/", lab, pt)))
+        den = ('<section class="portal-box">\n<h1>%s</h1>\n<p class="sub">The email or password you entered is incorrect.</p>\n<p><a class="btn" href="/portal/">Try again</a></p>\n</section>' % lab)
+        pages_extra.append(("portal/denied.html", mk("portal/denied.html", lab, den)))
+
+    # статические файлы
+    css_path = "%s/%s/%s" % (root, A, p["css"])
+    css = rd(css_path) + CSS_ADD
+    htmls = [ix, pv, nf] + [t for _, t in pages_extra]
+    names = class_names(htmls, css) | {n for n in NEW_CLASSES if n not in KEEP}
+    # классы шаблонов публикации: берём все, что встречается в шаблонах
+    for tpl in (home_block.__code__.co_consts + card_html.__code__.co_consts + write_post.__code__.co_consts):
+        if isinstance(tpl, str):
+            for v in re.findall(r'class="([^"]*)"', tpl):
+                names.update(c for c in v.split() if c not in KEEP)
+    cmap = make_map(names, rng)
+    if os.environ.get("RB_NO_RENAME"):
+        cmap = dict((n, n) for n in names)
+    p["map"] = cmap
+    json.dump(cmap, open(root + "/.site/classes.json", "w"))
+    sj = dict((k, v) for k, v in p.items() if k != "map")
+    json.dump(sj, open(root + "/.site/site.json", "w"), default=str)
+    wr(css_path, rn_css(css, cmap), os.stat(css_path).st_mtime)
+    jp = "%s/%s/%s" % (root, A, p["js"])
+    wr(jp, rn_js(rd(jp), cmap), os.stat(jp).st_mtime)
+    wr(root + "/index.html", rn_html(ix, cmap))
+    wr(root + "/privacy.html", rn_html(pv, cmap))
+    wr(root + "/404.html", rn_html(nf, cmap))
+    for rel, t in pages_extra:
+        wr(root + "/" + rel, rn_html(t, cmap))
+    # изображения и манифест
+    pal = p["pal"]
+    wr("%s/%s/img/og.png" % (root, A), cover(1200, 630, pal, random.Random("%s:og" % p["seed"]), grain=0))
+    wr(root + "/apple-touch-icon.png", icon_png(180, pal[1], (255, 255, 255)))
+    wr(root + "/site.webmanifest", json.dumps({"name": p["company"], "short_name": p["company"][:12], "start_url": "/", "display": "browser",
+        "theme_color": re.search(r'theme-color" content="([^"]+)"', ix).group(1), "background_color": re.search(r'theme-color" content="([^"]+)"', ix).group(1),
+        "icons": [{"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"}]}, indent=2))
+    # возраст файлов: статика старше страниц
+    lm = datetime.date.fromisoformat(p["lastmod"])
+    ar = random.Random("%s:age" % p["seed"])
+    for rel in ("%s/%s" % (A, p["css"]), "%s/%s" % (A, p["js"]), "favicon.svg", "apple-touch-icon.png", "site.webmanifest", "privacy.html", "404.html", "robots.txt"):
+        fp = root + "/" + rel
+        if os.path.exists(fp):
+            os.utime(fp, (ts(lm - datetime.timedelta(days=ar.randint(5, 220)), ar),) * 2)
+    os.utime(root + "/index.html", (ts(lm, ar),) * 2)
+    publish(root, force=True)
+    return p
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.exit("usage: site.py build|publish|warm КАТАЛОГ")
+    cmd, root = sys.argv[1], sys.argv[2].rstrip("/")
+    if cmd == "build":
+        p = build(root)
+        print("записи блога: %d, раздел /%s/" % (len(posts_until(p, today())), p["sec"]))
+    elif cmd == "publish":
+        publish(root)
+    elif cmd == "warm":
+        warm(root)
+
+
+# ───────────────────────── обращения к собственному сайту ─────────────────────────
+def uas():
+    d = (today() - datetime.date(2024, 11, 12)).days
+    cr = 131 + int(d / 28.2)
+    ff = 133 + int((today() - datetime.date(2024, 11, 26)).days / 28)
+    return ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36" % (cr - random.randint(0, 2)),
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36" % (cr - random.randint(0, 2)),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:%d.0) Gecko/20100101 Firefox/%d.0" % (ff, ff),
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Mobile Safari/537.36" % (cr - random.randint(0, 2)),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36 Edg/%d.0.0.0" % (cr, cr)]
+
+
+def fetch(host, path, ua, lang, ref=None):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with socket.create_connection(("127.0.0.1", 443), timeout=8) as s:
+        with ctx.wrap_socket(s, server_hostname=host) as t:
+            h = "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\nAccept-Language: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s\r\n" % (
+                path, host, ua, lang, ("Referer: %s\r\n" % ref) if ref else "")
+            t.sendall(h.encode())
+            buf = b""
+            while len(buf) < 600000:
+                c = t.recv(65536)
+                if not c:
+                    break
+                buf += c
+    return buf.decode("latin-1", "replace")
+
+
+def warm(root):
+    try:
+        p = json.load(open(root + "/.site/site.json", encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if random.random() < 0.35:
+        return   # визиты нерегулярны
+    host, ua = p["domain"], random.choice(uas())
+    lang = "en-US,en;q=0.9" if random.random() < 0.7 else "en-GB,en;q=0.8"
+    paths = ["/"]
+    if random.random() < 0.55:
+        paths.append("/%s/" % p["sec"])
+    if random.random() < 0.3:
+        paths.append("/privacy.html")
+    crawler = random.random() < 0.25
+    if crawler:
+        paths = ["/robots.txt", "/sitemap.xml"] + (["/"] if random.random() < 0.5 else [])
+    prev = None
+    for path in paths:
+        try:
+            body = fetch(host, path, ua, lang, prev)
+            if not crawler and path.endswith(("/", ".html")):
+                for a in re.findall(r'(?:href|src)="(/[^"#?]+\.(?:css|js|svg|png|webmanifest))"', body)[:6]:
+                    time.sleep(random.uniform(0.05, 0.4))
+                    fetch(host, a, ua, lang, "https://%s%s" % (host, path))
+        except Exception:
+            return
+        prev = "https://%s%s" % (host, path)
+        time.sleep(random.uniform(2, 20))
+
+
+if __name__ == "__main__":
+    main()
+RB_SITE_PY_EOF
+    chmod 600 "$SITE_DIR/site.py"
+    if python3 "$SITE_DIR/site.py" build "$WEBROOT"; then
+        echo "  -> Надстройка: готово (блог, обложки, форма, манифест)"
+    else
+        paint "$C_YELLOW" "⚠ Надстройка не выполнена: сайт создан в базовом виде"
+    fi
+else
+    echo "  -> Надстройка пропущена (нет python3 или HONEYPOT_NO_EXTRAS=1): сайт создан в базовом виде"
+fi
 
 # ---------- «возраст» файлов: правдоподобные даты изменения ----------
 # Не меняем timestamps и права уже существовавших файлов в каталоге сайта.

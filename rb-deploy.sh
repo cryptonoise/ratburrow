@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.38"
+RB_PART_VERSION="4.39"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -9,6 +9,250 @@ make_scripts() {
   local D="$TMPD"
 
   # Генератор Honeypot вынесен в отдельный файл rb-honeypot.sh (репозиторий): скачивается в момент, когда нужен (honeypot_fetch)
+
+  # «Живой» сайт: дополнения nginx и chain-site-refresh с публикацией записей блога (ставятся при установке и при обновлении)
+  cat > "$D/site-nginx.py" <<'PYEOF'
+#!/usr/bin/env python3
+# nginx для «живого» сайта: кэш и сжатие статики, форма, вход в портал, журнал только для страниц сайта.
+# Подключается одной строкой include в конфиг сайта; секретные пути и панель не затрагиваются. При ошибке nginx -t возвращается прежнее состояние.
+import os, re, shutil, subprocess, sys
+
+CONF = os.environ.get("RB_NGINX_CONF", "/etc/nginx/sites-available/xpn.conf")
+SNIP = os.environ.get("RB_NGINX_SNIPPET", "/etc/nginx/snippets/chain-site-extras.conf")
+RELOAD = os.environ.get("RB_NGINX_RELOAD", "systemctl reload nginx").split()
+TEST = os.environ.get("RB_NGINX_TEST", "nginx -t").split()
+LOG = "/var/log/nginx/site-access.log"
+INC = "    include %s;\n" % SNIP
+
+SNIPPET = """# Управляется скриптом установки: файл перезаписывается при обновлении.
+location ~* \\.(?:css|js|png|jpe?g|webp|gif|svg|ico|woff2?|webmanifest)$ {
+    expires 30d;
+    gzip on; gzip_vary on; gzip_min_length 512;
+    gzip_types text/css application/javascript image/svg+xml application/manifest+json;
+    access_log LOG;
+    limit_req zone=chain_site burst=60 nodelay;
+    try_files $uri =404;
+}
+location ~* \\.(?:html?|xml|txt)$ {
+    gzip on; gzip_vary on; gzip_min_length 512;
+    gzip_types text/plain application/xml application/rss+xml;
+    access_log LOG;
+    limit_req zone=chain_site burst=30 nodelay;
+    try_files $uri =404;
+}
+location ~ /$ {
+    gzip on; gzip_vary on; gzip_min_length 512;
+    access_log LOG;
+    limit_req zone=chain_site burst=30 nodelay;
+    try_files $uri/index.html =404;
+}
+location = /contact/send {
+    limit_req zone=chain_site burst=5 nodelay;
+    access_log LOG;
+    if ($request_method != POST) { return 302 /#contact; }
+    error_page 405 =200 /sent.html;
+    try_files /sent.html =404;
+}
+location = /portal/auth {
+    limit_req zone=chain_site burst=5 nodelay;
+    access_log LOG;
+    if ($request_method != POST) { return 302 /portal/; }
+    error_page 405 =401 /portal/denied.html;
+    try_files /portal/denied.html =404;
+}
+""".replace("LOG", LOG)
+
+
+def run(cmd):
+    return subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main():
+    try:
+        conf = open(CONF, encoding="utf-8").read()
+    except OSError:
+        sys.exit("конфиг сайта не найден: " + CONF)
+    old_snip = open(SNIP, encoding="utf-8").read() if os.path.exists(SNIP) else None
+    os.makedirs(os.path.dirname(SNIP), exist_ok=True)
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    open(SNIP, "w", encoding="utf-8").write(SNIPPET)
+    new = conf
+    if SNIP not in conf:
+        m = re.search(r"^[ \t]*location ~ /\\\.\(\?!well-known\)", conf, re.M)
+        if m is None:
+            ms = list(re.finditer(r"^[ \t]*location / \{", conf, re.M))
+            m = ms[-1] if ms else None
+        if m is None:
+            sys.exit("не найдено место для include в конфиге сайта")
+        new = conf[:m.start()] + INC + conf[m.start():]
+    if new != conf:
+        shutil.copyfile(CONF, CONF + ".bak-site")
+        open(CONF, "w", encoding="utf-8").write(new)
+    if run(TEST) != 0:
+        open(CONF, "w", encoding="utf-8").write(conf)
+        if old_snip is None:
+            os.remove(SNIP)
+        else:
+            open(SNIP, "w", encoding="utf-8").write(old_snip)
+        sys.exit("nginx -t не прошёл, прежняя конфигурация возвращена")
+    if run(RELOAD) != 0:
+        sys.exit("не удалось перезагрузить nginx")
+    print("nginx: дополнения сайта применены")
+
+
+main()
+PYEOF
+  cat > "$D/site-refresh.py" <<'PYEOF'
+#!/usr/bin/env python3
+# Обновляет содержимое «живых» эндпоинтов сайта; набор путей выбран при установке (/etc/chain-site.endpoints), запускается таймером
+import datetime, json, os, random, re, sys
+try:
+    domain = open("/etc/chain-site.domain").read().strip()
+    eps = json.load(open("/etc/chain-site.endpoints"))
+except (OSError, ValueError):
+    sys.exit(0)
+root = "/var/www/honeypot/" + domain
+if not os.path.isdir(root):
+    sys.exit(0)
+import subprocess
+engine = root + "/.site/site.py"
+if len(sys.argv) > 1 and sys.argv[1] == "warm":   # обращения к собственному сайту (по таймеру, нерегулярно)
+    if os.path.isfile(engine):
+        subprocess.call(["python3", engine, "warm", root], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+    sys.exit(0)
+name = domain.split(".")[0].capitalize()
+try:
+    t = re.search(r"<title>(.*?)</title>", open(root + "/index.html", encoding="utf-8").read(), re.S | re.I)
+    if t:
+        name = re.split(r"\s+[—|–-]\s+", t.group(1).strip())[0] or name
+except OSError:
+    pass
+now = datetime.datetime.now(datetime.timezone.utc)
+day = random.Random(now.strftime("%Y%m%d") + domain)
+minute = random.Random(now.strftime("%Y%m%d%H") + str(now.minute // 5) + domain)
+comps = [("Web application", 99.98), ("API", 99.96), ("Authentication", 99.99), ("Background jobs", 99.94)]
+rows = [(c, u, minute.randint(38, 140)) for c, u in comps]
+bars = "".join('<i class="%s"></i>' % ("w" if day.random() < 0.03 else "g") for _ in range(90))
+html = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%(n)s — System status</title><style>body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1b1f24}
+main{max-width:720px;margin:40px auto;padding:0 20px}h1{font-size:24px;margin:0 0 4px}.ok{color:#1a7f37;font-weight:600}
+.card{background:#fff;border:1px solid #e3e6ea;border-radius:10px;padding:6px 18px;margin:18px 0}
+.r{display:flex;justify-content:space-between;padding:12px 0;border-bottom:1px solid #eef0f2}.r:last-child{border:0}.s{color:#6a737d;font-size:14px}
+.b{display:flex;gap:2px;height:30px;margin-top:10px}.b i{flex:1;border-radius:2px}.g{background:#2da44e}.w{background:#d4a72c}
+small{color:#6a737d}</style></head><body><main><h1>%(n)s Status</h1><div class="ok">All systems operational</div>
+<div class="card">%(rows)s</div><div class="card"><div class="r"><span>Uptime — last 90 days</span><span class="s">99.97%%</span></div>
+<div class="b">%(bars)s</div><p><small>Updated %(t)s UTC</small></p></div></main></body></html>
+""" % {"n": name, "t": now.strftime("%Y-%m-%d %H:%M"), "bars": bars,
+       "rows": "".join('<div class="r"><span>%s</span><span class="s">%.2f%% · %d ms</span></div>' % (c, u, ms) for c, u, ms in rows)}
+site = random.Random(domain)   # значения, стабильные для этого сайта
+svc = domain.split(".")[0]
+ver = "%d.%d.%d" % (site.randint(1, 4), site.randint(0, 19), site.randint(0, 9))
+build = "%07x" % site.getrandbits(28)
+start = datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(days=site.randint(0, 400))
+up = int((now - start).total_seconds())
+ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+expires = (now + datetime.timedelta(days=365)).strftime("%Y-%m-%dT00:00:00.000Z")
+bodies = {
+    # Health
+    "health_json": json.dumps({
+        "status": "ok",
+        "service": svc,
+        "version": ver,
+        "uptime_seconds": up,
+        "timestamp": ts
+    }),
+
+    # Status
+    "status_json": json.dumps({
+        "status": "operational",
+        "components": [
+            {"name": c, "status": "operational", "latency_ms": ms}
+            for c, u, ms in rows
+        ],
+        "updated_at": ts
+    }),
+
+    # Ping
+    "ping_json": json.dumps({
+        "pong": True,
+        "time": int(now.timestamp())
+    }),
+
+    # Version
+    "version_json": json.dumps({
+        "name": svc,
+        "version": ver,
+        "build": build
+    }),
+
+    # Ready
+    "ready_json": json.dumps({
+        "ready": True
+    }),
+
+    # Info
+    "info_json": json.dumps({
+        "service": svc,
+        "version": ver,
+        "build": build,
+        "status": "operational",
+        "components": len(rows),
+        "updated_at": ts
+    }),
+
+    # Uptime
+    "uptime_json": json.dumps({
+        "service": svc,
+        "uptime_seconds": up,
+        "started_at": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": ts
+    }),
+
+    # Prometheus metrics
+    "metrics_text": "\n".join(
+        [
+            "# HELP process_uptime_seconds Process uptime in seconds",
+            "# TYPE process_uptime_seconds gauge",
+            "process_uptime_seconds %d" % up,
+            "# HELP service_component_latency_ms Component response latency",
+            "# TYPE service_component_latency_ms gauge",
+        ] + [
+            'service_component_latency_ms{component="%s"} %d' %
+            (c.lower().replace(" ", "_"), ms)
+            for c, u, ms in rows
+        ]
+    ) + "\n",
+
+    # Text responses
+    "text_ok": "OK\n",
+    "text_pong": "pong\n",
+
+    # Standard files
+    "robots": "User-agent: *\nDisallow: /api/\nDisallow: /admin/\n",
+
+    "security": (
+        "Contact: mailto:security@%s\n"
+        "Expires: %s\n"
+        "Preferred-Languages: en\n"
+    ) % (domain, expires),
+
+    # HTML status page
+    "status_html": html,
+}
+os.makedirs(root + "/.ep", exist_ok=True)
+for e in eps:
+    body = bodies.get(e.get("kind"))
+    if body is None or not re.fullmatch(r"[0-9a-f]{12}", str(e.get("id", ""))):
+        continue
+    fn = root + "/.ep/" + e["id"]
+    open(fn + ".tmp", "w", encoding="utf-8").write(body)
+    os.replace(fn + ".tmp", fn)
+
+# записи блога, список, лента, карта сайта, год в подвале: движок лежит в каталоге сайта и сам решает, есть ли что публиковать
+if os.path.isfile(engine):
+    subprocess.call(["python3", engine, "publish", root], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+
+PYEOF
 
   # RELAY: пакеты (обновление системы делает пункт «Подготовить сервер»)
   cat > "$D/relay-pkgs.sh" <<'EOF'

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.38"
+RB_VERSION="4.39"
 NAME="RatBurrow"
 
 set -u
@@ -1268,6 +1268,8 @@ honeypot_fetch() {
   fi
   head -n1 "$dst" | grep -q '^#!' || { echo "rb-honeypot.sh: неверный формат файла (нет shebang)" >&2; return 1; }
   grep -q 'Honeypot generator' "$dst" || { echo "rb-honeypot.sh: файл не похож на генератор Honeypot" >&2; return 1; }
+  local hv; hv=$(sed -n 's/^HP_VERSION="\(.*\)"/\1/p' "$dst" | head -n1)
+  { [ -n "$hv" ] && [ "$(printf '%s\n%s\n' 0.6 "$hv" | sort -V | head -n1)" = 0.6 ]; } || { echo "rb-honeypot.sh: версия ${hv:-неизвестна}, нужна 0.6 или новее" >&2; return 1; }
   bash -n "$dst" || { echo "rb-honeypot.sh: синтаксическая ошибка в скачанном файле" >&2; return 1; }
   chmod 600 "$dst"
 }
@@ -1275,6 +1277,87 @@ honeypot_fetch() {
 # Генерация сайта: только файлы (dry-run), без apt/nginx/certbot — их делает основной скрипт
 honeypot_generate() {
   HONEYPOT_DRYRUN=1 HONEYPOT_WEBROOT="/var/www/honeypot/$DOMAIN" bash "$TMPD/rb-honeypot.sh" "$DOMAIN"
+}
+
+# ───────────────────────── «живой» сайт: рабочие файлы, nginx, пересоздание при обновлении ─────────────────────────
+# chain-site-refresh (эндпоинты + публикация записей блога по расписанию) и таймеры: эндпоинты раз в 5 минут, обращения к своему сайту раз в несколько часов
+site_runtime_install() {
+  install -m 755 "$TMPD/site-refresh.py" /usr/local/bin/chain-site-refresh || return 1
+  cat > /etc/systemd/system/chain-site-refresh.service <<'EOT'
+[Unit]
+Description=Refresh status pages of the site
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/chain-site-refresh
+EOT
+  cat > /etc/systemd/system/chain-site-refresh.timer <<'EOT'
+[Unit]
+Description=Refresh status pages every 5 minutes
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=300
+
+[Install]
+WantedBy=timers.target
+EOT
+  cat > /etc/systemd/system/chain-site-warm.service <<'EOT'
+[Unit]
+Description=Occasional visit to the own site
+
+[Service]
+Type=oneshot
+Nice=15
+ExecStart=/usr/local/bin/chain-site-refresh warm
+EOT
+  cat > /etc/systemd/system/chain-site-warm.timer <<'EOT'
+[Unit]
+Description=Occasional visit to the own site every few hours
+
+[Timer]
+OnBootSec=25min
+OnUnitActiveSec=3h
+RandomizedDelaySec=2h
+
+[Install]
+WantedBy=timers.target
+EOT
+  systemctl daemon-reload
+  systemctl enable --now chain-site-refresh.timer chain-site-warm.timer >/dev/null 2>&1 || true
+}
+site_nginx_apply() { python3 "$TMPD/site-nginx.py"; }
+site_recover_seed() {  # сид прежнего сайта: файл сайта (с версии 0.6) или журнал установки
+  local s="" root="/var/www/honeypot/$DOMAIN"
+  [ -s "$root/.site/seed" ] && s=$(head -n1 "$root/.site/seed")
+  if [ -z "$s" ] && [ -f "$LOG" ]; then s=$(grep -a -E 'Сид: +[0-9]+' "$LOG" | tail -n1 | sed -E 's/.*Сид: +([0-9]+).*/\1/'); fi
+  case "$s" in ''|*[!0-9]*) s="" ;; esac
+  printf '%s' "$s"
+}
+# Пересоздание сайта новой версией генератора: сначала во временный каталог, затем замена; эндпоинты (.ep) переносятся, при сбое остаётся прежний сайт
+site_rebuild() {
+  local root="/var/www/honeypot/$DOMAIN" new="/var/www/honeypot/.rb-new-$DOMAIN" old="/var/www/honeypot/.rb-old-$DOMAIN" seed oldn newn
+  [ -d "$root" ] || { echo "каталог сайта не найден: $root"; return 1; }
+  rm -rf "$new" "$old"
+  HP_PROXY=$(github_proxy_open)
+  if ! honeypot_fetch; then github_proxy_close "$HP_PROXY"; HP_PROXY=""; return 1; fi
+  github_proxy_close "$HP_PROXY"; HP_PROXY=""
+  seed=$(site_recover_seed)
+  oldn=$(sed -n 's/.*og:site_name" content="\([^"]*\)".*/\1/p' "$root/index.html" | head -n1)
+  env HONEYPOT_DRYRUN=1 HONEYPOT_WEBROOT="$new" ${seed:+HONEYPOT_SEED=$seed} bash "$TMPD/rb-honeypot.sh" "$DOMAIN" || { rm -rf "$new"; return 1; }
+  [ -s "$new/index.html" ] || { echo "генератор не создал index.html"; rm -rf "$new"; return 1; }
+  newn=$(sed -n 's/.*og:site_name" content="\([^"]*\)".*/\1/p' "$new/index.html" | head -n1)
+  [ -d "$root/.ep" ] && cp -a "$root/.ep" "$new/.ep"
+  if ! mv "$root" "$old" || ! mv "$new" "$root"; then
+    [ -d "$root" ] || mv "$old" "$root"
+    echo "замена каталога сайта не удалась, прежний сайт возвращён"; return 1
+  fi
+  rm -rf "$old"
+  if [ -n "$seed" ] && [ "$oldn" = "$newn" ]; then echo "сайт пересоздан, название и контакты сохранены: $newn"; else echo "сайт создан заново: «$oldn» → «$newn» (сид прежнего сайта не найден или генератор изменился)"; fi
+}
+site_verify() {  # главная отдаётся с кодом 200 по HTTPS (через собственный nginx)
+  local c; c=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" 2>/dev/null)
+  echo "главная: HTTP $c"; [ "$c" = 200 ]
 }
 
 # Выбор при сбое Honeypot: 0 — повторить попытку, 1 — отменить установку с откатом
@@ -1469,6 +1552,7 @@ run_install() {
   # [9] служебные команды, подписка, инбаунды, финальный nginx
   section "RELAY: подписка, инбаунды 3x-ui, nginx"
   step_run "Служебные команды: chain-status, chain-set-backend, sync-sub-path, обновление «живых» страниц" lscript "$TMPD/helper-relay.sh" || warn "служебные команды установлены не полностью"
+  step_run "Сайт: chain-site-refresh (эндпоинты, публикация записей блога) и таймеры" site_runtime_install || warn "таймеры сайта установлены не полностью (см. лог)"
   printf '%s\n' "$DOMAIN" > /etc/chain-site.domain
   /usr/local/bin/chain-site-refresh >>"$LOG" 2>&1 || warn "страницы статуса не созданы"
   SUB_PATHS=$(lscript "$TMPD/sub-setup.sh" "$DOMAIN" https "$SUB_TITLE" 2>>"$LOG" | tail -n1)
@@ -1477,6 +1561,7 @@ run_install() {
   chain_load || die "3x-ui не вернул идентификаторы инбаундов (см. лог)"
   save_conf
   step_run "nginx: сертификат, секретные пути, «живые» эндпоинты, автопродление (панель: скрыта)" python3 "$TMPD/nginx-final.py" "$DOMAIN" "$xw" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" "$HIDE_PANEL" "$VER_PATH" || die "не удалось включить финальный конфиг nginx"
+  step_run "nginx: кэш и сжатие статики сайта, форма, журнал страниц сайта" site_nginx_apply || warn "дополнения nginx для сайта не применены (см. лог)"
   step_run "nginx: возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 2 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
   step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
   /usr/local/bin/sync-sub-path >>"$LOG" 2>&1 || true
@@ -1634,6 +1719,7 @@ _run_component_update() {
   info "BACKEND: сторож запоминает версию Xray моста; при запуске скрипта RELAY спрашивает её по тому же ограниченному SSH-ключу (команда «версия»)"
   info "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY); инбаунд пользователей переводится на stream-up (как туннель), параметры packet-up убираются; клиенты получают режим с подпиской — при неудачной проверке всё возвращается"
   info "RELAY: nginx перезапустится с MALLOC_* (иначе память воркера раздувается до сотен МБ из-за фрагментации heap) и окном HTTP/2 2 МБ на поток (вместо 4 МБ), кадрами 16 КБ и буфером чтения 64 КБ для XHTTP: соединения оборвутся на несколько секунд"
+  info "RELAY: сайт (Honeypot) пересоздаётся новой версией генератора: блог с записями по расписанию, обложки, форма, служебные файлы, другие имена классов; название и контакты сохраняются, если найден сид прежнего сайта; эндпоинты и секретные пути не меняются; при сбое остаётся прежний сайт"
   info "RELAY и BACKEND: fq на сетевом интерфейсе (BBR без fq работает без pacing; поднимается и при загрузке), кольцо приёма сетевой карты на максимум при загрузке"
   info "RELAY и BACKEND: zram-своп, потолок TCP-памяти и размеров сокетных буферов, защита x-ui, Xray и моста от OOM с автоперезапуском (лимиты и earlyoom версии 4.16 убираются); в инбаунде пользователей сервер буферизует не более 12 POST вне очереди вместо 30"
   [ "$TUNNEL_ROTATE" = 0 ] || info "BACKEND: соединениям моста задаётся случайный срок жизни $TUNNEL_ROTATE с (если его ещё нет в конфиге моста); мост перезапустится один раз, идущие загрузки после этого не обрываются"
@@ -1651,6 +1737,12 @@ _run_component_update() {
   step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
   step_run "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY)" install -m 755 "$TMPD/speedtest.py" /usr/local/bin/chain-speedtest || warn "chain-speedtest не установлен"
   step_run "RELAY: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" net_tune_install || warn "fq на RELAY не применён (см. лог)"
+  section "Сайт (Honeypot)"
+  step_run "RELAY: сайт — пересоздание новой версией генератора (прежние эндпоинты сохраняются)" site_rebuild || warn "сайт не пересоздан (см. лог): остался прежний"
+  step_run "RELAY: nginx — кэш и сжатие статики, форма, журнал страниц сайта" site_nginx_apply || warn "дополнения nginx для сайта не применены (см. лог)"
+  step_run "RELAY: chain-site-refresh (публикация записей) и таймеры сайта" site_runtime_install || warn "таймеры сайта установлены не полностью (см. лог)"
+  step_run "RELAY: первая публикация записей" /usr/local/bin/chain-site-refresh || true
+  step_run "RELAY: проверка сайта по HTTPS" site_verify || warn "главная страница не ответила кодом 200 (см. лог)"
   section "BACKEND"
   step_run "Инструменты моста (chain-update-bridge записывает версию Xray)" rscript "$TMPD/bridge-tools.sh" || die "инструменты моста не обновлены (см. лог)"
   step_run "Сторож моста (запоминает версию Xray) и команда «версия» для RELAY" rscript "$TMPD/watchdog-install.sh" "$TUNNEL_CONNECTIONS" "$TUNNEL_ROTATE" || die "BACKEND не обновлён (см. лог)"
@@ -1912,7 +2004,7 @@ backend_uninstall() {
 relay_uninstall() {  # relay_uninstall rm_xui rm_web
   local rm_xui="$1" rm_web="$2" d="${DOMAIN:-$(marker_get DOMAIN)}"
   [ -x /usr/local/sbin/chain-memory ] && /usr/local/sbin/chain-memory remove >/dev/null 2>&1 || true
-  systemctl disable --now chain-site-refresh.timer sync-sub-path.timer chain-xray-version.timer chain-xray-version.path chain-health.timer chain-certcheck.timer chain-boot-test.timer >/dev/null 2>&1 || true
+  systemctl disable --now chain-site-refresh.timer chain-site-warm.timer sync-sub-path.timer chain-xray-version.timer chain-xray-version.path chain-health.timer chain-certcheck.timer chain-boot-test.timer >/dev/null 2>&1 || true
   rm -rf /var/lib/chain /var/lib/chain-incident
   rm -f /etc/systemd/system/chain-certcheck.service /etc/systemd/system/chain-certcheck.timer /etc/systemd/system/chain-boot-test.service /etc/systemd/system/chain-boot-test.timer \
     /usr/local/bin/chain-certcheck /usr/local/bin/chain-boot-test /usr/local/bin/chain-failclosed /usr/local/bin/chain-incident /etc/logrotate.d/chain-incidents \
@@ -1921,6 +2013,7 @@ relay_uninstall() {  # relay_uninstall rm_xui rm_web
   rm -f /etc/systemd/system/chain-health.service /etc/systemd/system/chain-health.timer /usr/local/bin/chain-health /run/chain-health.lock
   rm -f /etc/systemd/system/chain-xray-version.service /etc/systemd/system/chain-xray-version.timer /etc/systemd/system/chain-xray-version.path \
     /usr/local/bin/chain-xray-version /etc/chain-site.endpoints
+  rm -f /etc/systemd/system/chain-site-warm.service /etc/systemd/system/chain-site-warm.timer /etc/nginx/snippets/chain-site-extras.conf /etc/nginx/sites-available/xpn.conf.bak-site /var/log/nginx/site-access.log*
   rm -f /etc/systemd/system/chain-site-refresh.service /etc/systemd/system/chain-site-refresh.timer \
     /etc/systemd/system/sync-sub-path.service /etc/systemd/system/sync-sub-path.timer \
     /usr/local/bin/chain-status /usr/local/bin/chain-test /usr/local/bin/chain-set-backend /usr/local/bin/chain-site-refresh /usr/local/bin/sync-sub-path \
