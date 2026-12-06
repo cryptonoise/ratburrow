@@ -1,6 +1,35 @@
-# RatBurrow
+<h1 align="center">RatBurrow</h1>
 
-Скрипт для настройки защищенного канала
+<p align="center">
+  <b>Защищённый канал RELAY ← BACKEND одной командой</b><br>
+  Снаружи обычный сайт на вашем домене, внутри обратный туннель и скрытая панель
+</p>
+
+<p align="center">
+  <img alt="Ubuntu" src="https://img.shields.io/badge/Ubuntu-E95420?logo=ubuntu&logoColor=white">
+  <img alt="Xray-core" src="https://img.shields.io/badge/Xray--core-XHTTP-6f42c1">
+  <img alt="3x-ui" src="https://img.shields.io/badge/3x--ui-panel-2ea44f">
+  <img alt="Bash" src="https://img.shields.io/badge/Bash-4EAA25?logo=gnubash&logoColor=white">
+</p>
+
+<p align="center">
+  <a href="#файлы-репозитория">Файлы</a> ·
+  <a href="#подготовка">Подготовка</a> ·
+  <a href="#установка-и-настройка">Установка</a> ·
+  <a href="#диагностика-rbchekersh">Диагностика</a>
+</p>
+
+Запуск (на каждом сервере: сначала «Подготовить сервер», затем на RELAY «Настроить защищенный канал»):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/ratburrow.sh | sudo bash
+```
+
+| Выглядит как сайт | Обратный туннель | Скрытая панель |
+|---|---|---|
+| Живой сайт-приманка со случайными служебными эндпоинтами, сертификат Let's Encrypt | BACKEND сам подключается к RELAY, наружу открыт только SSH | Вход только через SSH-туннель, подписка готовой ссылкой |
+
+## Возможности
 
 - **Два сервера, один канал.**
   - RELAY в РФ принимает клиентов, BACKEND за рубежом выпускает трафик в интернет.
