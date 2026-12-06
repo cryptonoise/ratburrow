@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.38 / rbcheker 3.5
+
+### Изменено
+- Клиентом указан Throne: в комментарии к `SUB_TITLE` в `ratburrow.sh`, в списке распознаваемых клиентов в `rbcheker.sh` (версия 3.5) и в README (подписка, таблица данных, раздел «Подписка»).
+
+### README
+- Названия клиентов Throne и Incy и репозиторий Xray-core стали кликабельными ссылками на GitHub: [Throne](https://github.com/throneproj/ThroneForAndroid), [Incy](https://github.com/INCY-DEV/incy-platforms), [Xray-core](https://github.com/XTLS/Xray-core).
+
 ## 4.37 / rbcheker 3.4
 
 ### Изменено

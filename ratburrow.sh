@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.37"
+RB_VERSION="4.38"
 NAME="RatBurrow"
 
 set -u
@@ -16,7 +16,7 @@ PANEL_PORT=999
 HONEYPOT_URL="${HONEYPOT_URL:-https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/rb-honeypot.sh}"   # генератор «живого» сайта (отдельный файл в репозитории)
 HONEYPOT_FILE="${HONEYPOT_FILE:-}"   # локальный rb-honeypot.sh вместо скачивания (для тестов/офлайна)
 HP_PROXY=""
-SUB_TITLE="${SUB_TITLE:-}"   # название подписки в клиентах (Incy, Happ): спрашивается при установке
+SUB_TITLE="${SUB_TITLE:-}"   # название подписки в клиентах (Incy, Throne): спрашивается при установке
 CHAIN_USER_PORT=21443     # 127.0.0.1: инбаунд пользователей (за nginx)
 CHAIN_TUNNEL_PORT=21444   # 127.0.0.1: инбаунд туннеля, к которому подключается мост BACKEND (за nginx)
 SELFTEST_PORT=21481       # 127.0.0.1: временный клиент для проверки цепочки
