@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.34"
+RB_VERSION="4.35"
 NAME="RatBurrow"
 
 set -u
@@ -1372,8 +1372,7 @@ run_install() {
     DOMAIN=""
   done
   EMAIL="admin@$DOMAIN"   # e-mail для Let's Encrypt: не спрашиваем
-  HIDE_PANEL=0
-  if confirm "Скрыть веб-доступ к панели 3x-ui (открывать только через SSH-туннель)?"; then HIDE_PANEL=1; fi
+  HIDE_PANEL=1   # веб-доступ к панели 3x-ui всегда закрыт: панель открывается только через SSH-туннель
   TUNNEL_OBFS=0   # обфускация HTTP-заголовков туннеля выключена: внутри TLS 1.3 она не видна; размер padding (100-1000 Б) работает и без неё
   while true; do
     ask SUB_TITLE "Название подписки (показывается в клиентах)" "${SUB_TITLE:-VPN}"
@@ -1402,11 +1401,7 @@ run_install() {
   kv "Domain" "$DOMAIN"
   kv "Honeypot" "https://$DOMAIN/ — сайт на RELAY + 2–5 служебных эндпоинтов (случайный набор при установке); чужие пути — 404"
   kv "Subscription" "название в клиентах: $SUB_TITLE; инбаунды панели: VPN (пользователи), TUNNEL (служебный)"
-  if [ $HIDE_PANEL -eq 1 ]; then
-    kv "3x-ui panel" "скрыта из сети: только через SSH-туннель → RELAY 127.0.0.1:$PANEL_PORT; подписка для Incy доступна на https://$DOMAIN"
-  else
-    kv "3x-ui panel" "https://$DOMAIN/<WebBasePath> → RELAY 127.0.0.1:$PANEL_PORT; подписка для Incy там же"
-  fi
+  kv "3x-ui panel" "скрыта из сети: только через SSH-туннель → RELAY 127.0.0.1:$PANEL_PORT; подписка для Incy доступна на https://$DOMAIN"
   kv "E-mail" "$EMAIL"
   print_reverse_tunnel_plan
   rule
@@ -1481,7 +1476,7 @@ run_install() {
   step_run "3x-ui: инбаунд пользователей (VLESS+XHTTP), инбаунд туннеля (reverse), маршрутизация" chain_inbounds || die "не удалось настроить 3x-ui через API (см. лог)"
   chain_load || die "3x-ui не вернул идентификаторы инбаундов (см. лог)"
   save_conf
-  step_run "nginx: сертификат, секретные пути, «живые» эндпоинты, автопродление (панель: $([ $HIDE_PANEL -eq 1 ] && echo скрыта || echo опубликована))" python3 "$TMPD/nginx-final.py" "$DOMAIN" "$xw" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" "$HIDE_PANEL" "$VER_PATH" || die "не удалось включить финальный конфиг nginx"
+  step_run "nginx: сертификат, секретные пути, «живые» эндпоинты, автопродление (панель: скрыта)" python3 "$TMPD/nginx-final.py" "$DOMAIN" "$xw" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" "$HIDE_PANEL" "$VER_PATH" || die "не удалось включить финальный конфиг nginx"
   step_run "nginx: возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 2 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
   step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
   /usr/local/bin/sync-sub-path >>"$LOG" 2>&1 || true
@@ -1545,7 +1540,7 @@ run_install() {
   ok "настройки сохранены: $CONF_FILE, метка установки: $MARKER_FILE"
 
   local site_code panel_url link
-  if [ $HIDE_PANEL -eq 1 ]; then panel_url="скрыта (только SSH-туннель)"; else panel_url="https://$DOMAIN/$xw"; fi
+  panel_url="скрыта (только SSH-туннель)"
   local tun_port=8999 tun_cmd tun_url
   local rp rk
   rp=$(relay_ssh_port)
@@ -1583,13 +1578,9 @@ run_install() {
   if [ "$site_code" = "200" ]; then ok "Проверка сайта: HTTP 200"; else warn "Проверка сайта вернула HTTP ${site_code:-000}; проверьте DNS, nginx и лог"; fi
   echo
   printf '  %sПАНЕЛЬ 3X-UI%s\n' "$B" "$R"
-  if [ "$HIDE_PANEL" -eq 1 ]; then
-    printf '  SSH подключение: %s%s%s\n' "$GRN" "$tun_cmd" "$R"
-    printf '  %s(замените ПУТЬ_К_КЛЮЧУ на путь к приватному ключу; окно с туннелем оставьте открытым)%s\n' "$DIM" "$R"
-    printf '  URL:       %s%s%s\n' "$GRN" "$tun_url" "$R"
-  else
-    printf '  URL:       %s%s%s\n' "$GRN" "$panel_url" "$R"
-  fi
+  printf '  SSH подключение: %s%s%s\n' "$GRN" "$tun_cmd" "$R"
+  printf '  %s(замените ПУТЬ_К_КЛЮЧУ на путь к приватному ключу; окно с туннелем оставьте открытым)%s\n' "$DIM" "$R"
+  printf '  URL:       %s%s%s\n' "$GRN" "$tun_url" "$R"
   printf '  Username:  %s%s%s\n' "$GRN" "$xu" "$R"
   printf '  Password:  %s%s%s\n' "$GRN" "$xp" "$R"
   echo
