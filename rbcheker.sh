@@ -19,7 +19,7 @@ if [ ! -t 0 ] && [ -z "${RB_SELF:-}" ]; then
 fi
 [ -n "${RB_SELF:-}" ] && rm -f "$RB_SELF"
 
-RB_VERSION="3.4"
+RB_VERSION="3.5"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -509,7 +509,7 @@ f_nic() {
   esac
 }
 f_vpn() {
-  local pat='xray|v2ray|sing-box|clash|mihomo|hiddify|happ|incy|v2box|wireguard|openvpn|tailscale|nekoray|outline|amnezia|zerotier|warp|nordvpn|protonvpn' found=""
+  local pat='xray|v2ray|sing-box|clash|mihomo|hiddify|throne|incy|v2box|wireguard|openvpn|tailscale|nekoray|outline|amnezia|zerotier|warp|nordvpn|protonvpn' found=""
   case $PLAT in
     mac)
       echo "— системный прокси:"; scutil --proxy 2>/dev/null | grep -E '(HTTP|HTTPS|SOCKS)Enable|ProxyAutoConfigEnable' | sed 's/^ *//'
