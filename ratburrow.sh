@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.35"
+RB_VERSION="4.36"
 NAME="RatBurrow"
 
 set -u
@@ -81,7 +81,7 @@ banner() {
   rule
   echo "  Защищённый канал RELAY ← BACKEND:"
   echo "   • подготовка сервера: обновление, SSH-порт и ключ, fail2ban, автообновления"
-  echo "   • RELAY (РФ): nginx + Let's Encrypt, «живой» сайт-приманка, панель 3x-ui и подписка"
+  echo "   • RELAY (RU): nginx + Let's Encrypt, «живой» сайт-приманка, панель 3x-ui и подписка"
   echo "   • BACKEND (за рубежом): мост Xray сам подключается к RELAY, входящие порты закрыты"
   echo "   • канал: VLESS + XHTTP по HTTPS на 443, секретные пути, всё остальное — 404"
   echo "   • клиент: Incy и любой клиент на Xray-core (подписка из панели)"
@@ -1131,7 +1131,7 @@ setup_restart_key() {
     "root@$BACKEND_IP" ping 2>>"$LOG" | grep -q "ключ работает"
 }
 
-# GitHub с RELAY из РФ бывает недоступен: тогда качаем через BACKEND (SOCKS поверх SSH); печатает адрес прокси (пусто — напрямую)
+# GitHub с RELAY из RU бывает недоступен: тогда качаем через BACKEND (SOCKS поверх SSH); печатает адрес прокси (пусто — напрямую)
 github_proxy_open() {
   local p=""
   if ! curl -fsS --max-time 12 -o /dev/null -I https://github.com >>"$LOG" 2>&1; then
