@@ -35,7 +35,7 @@ DOMAIN="${1:-}"
 if [ -z "$DOMAIN" ]; then
     [[ -t 1 ]] && clear
     paint "$C_CYAN$C_BOLD" "╭────────────────────────────────────────────────────────────╮"
-    paint "$C_CYAN$C_BOLD" "│                 HONEYPOT GENERATOR v0.4                    │"
+    paint "$C_CYAN$C_BOLD" "│                 HONEYPOT GENERATOR v0.5                    │"
     paint "$C_CYAN$C_BOLD" "╰────────────────────────────────────────────────────────────╯"
     echo "  Генерация сайта • безопасная настройка nginx • HTTPS"
     echo
@@ -406,7 +406,7 @@ BR_CO=("" "" n r l s m x)
 BR_EN=(a o is on ia um ar en ix el)
 WORDS=(Nord Vela Lumen Aster Vero Arcus Solace Pelago Meridian Orbit Cobalt Juniper Beacon Quarry Tern Alba Kestrel Linden Marlow Corvus Tallis Halden Oriel Verity)
 PRE=(North West Iron Clear Silver Fox Birch Cedar Elm Oak Lark Tide Bright Green Grey Red Pine Wren Ash Summer Harbor Mill)
-POST=(field wood stone light well bridge gate path ridge brook point haven line vale)
+NAME_POST=(field wood stone light well bridge gate path ridge brook point haven line vale)
 ST_STEM=(Maple Harbor Mill Park King Queen Church Station Elm Victoria Bridge Orchard Cedar Market Lake Grove Albert Willow Meadow Hill River High)
 ST_TYPE=(Street Road Avenue Lane Way Square Court)
 NL_STEM=(Kerk Molen Linden Haven Markt Bloem Oranje Konings Zuider Noorder Dijk Beuk Wilgen Prins)
@@ -708,7 +708,7 @@ gen_org() {
     rnd 0 2
     case "$R" in
         0) gen_brand; a="$R" ;;
-        1) pick PRE; a="$R"; pick POST; a="${a}${R}" ;;
+        1) pick PRE; a="$R"; pick NAME_POST; a="${a}${R}" ;;
         *) gen_surname; a="$R" ;;
     esac
     pick ORG_NOUN; R="$a $R"
@@ -765,7 +765,7 @@ while [ "$S2" = "$S1" ]; do gen_surname; S2="$R"; done
 chance 60
 if [ "$R" -eq 1 ]; then pick WORDS; else gen_brand; fi
 W1="$R"
-pick PRE; P1="$R"; pick POST; P2="$R"
+pick PRE; P1="$R"; pick NAME_POST; P2="$R"
 # Основа названия — левая «значимая» метка домена (rescorp.norest.art → Rescorp);
 # варианты: «Rescorp Consulting» (суффикс темы), «Rescorp Group», «Rescorp & Co.», «Rescorp».
 # HONEYPOT_RANDOM_NAME=1 — вернуть полностью случайные названия.
