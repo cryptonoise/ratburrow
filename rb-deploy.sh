@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.32"
+RB_PART_VERSION="4.33"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -1411,7 +1411,7 @@ PYEOF
   # BACKEND: мост Xray (обратный туннель к RELAY)
   cat > "$D/bridge-install.sh" <<'EOF'
 set -Eeuo pipefail
-RELAY="$1"; DOMAIN="$2"; TPATH="$3"; TUUID="$4"; VPATH="${5:-}"; TOBFS="${6:-0}"; XRAYV="${7:-}"; TCONN="${8:-8}"
+RELAY="$1"; DOMAIN="$2"; TPATH="$3"; TUUID="$4"; VPATH="${5:-}"; TOBFS="${6:-0}"; XRAYV="${7:-}"; TCONN="${8:-8}"; TROT="${9:-}"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 case "$(uname -m)" in
   x86_64 | amd64) ARCH=64 ;;
@@ -1435,13 +1435,18 @@ unzip -oq "$tmp/x.zip" xray -d "$tmp"
 install -m 755 "$tmp/xray" /usr/local/bin/chain-xray
 id chainbridge >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin chainbridge
 mkdir -p /etc/chain-bridge
-python3 - "$RELAY" "$DOMAIN" "$TPATH" "$TUUID" "$TOBFS" "$TCONN" <<'PY'
+python3 - "$RELAY" "$DOMAIN" "$TPATH" "$TUUID" "$TOBFS" "$TCONN" "$TROT" <<'PY'
 import json, re, subprocess, sys
-relay, domain, tpath, tuuid, tobfs, tconn = sys.argv[1:7]
+relay, domain, tpath, tuuid, tobfs, tconn, trot = sys.argv[1:8]
 # xmux моста: keepalive и лимит TCP-соединений. Без maxConnections Xray открывает соединения по числу параллельных потоков (их набегало 20 и более),
 # а на одном ядре и пути с потерями много малозагруженных соединений хуже нескольких «прогретых»; 0 — не ограничивать
 bridge_xmux = {"hKeepAlivePeriod": 15}
 if tconn.isdigit() and int(tconn) > 0: bridge_xmux["maxConnections"] = int(tconn)
+# срок жизни соединения моста: по его истечении соединению не назначаются новые запросы, а закрывается оно после последнего идущего
+# (идущие загрузки не обрываются); случайный срок из диапазона убирает ровный ритм. Без этого поля при заданных maxConnections/hKeepAlivePeriod
+# соединения моста живут бессрочно. Пустое значение или 0 — не задавать
+if trot and trot != "0":
+    bridge_xmux["hMaxReusableSecs"] = int(trot) if trot.isdigit() else trot
 cfg = {
     "log": {"loglevel": "warning", "access": "none"},
     "outbounds": [
@@ -1905,16 +1910,60 @@ systemctl enable --now chain-health.timer chain-certcheck.timer chain-boot-test.
 /usr/local/bin/chain-health || true
 __CHAIN_EOF__
 
+  # BACKEND: временная смена срока жизни соединений моста для проверки ротации (set ДИАПАЗОН) и возврат прежнего конфига (restore)
+  cat > "$D/rotate-probe.sh" <<'__CHAIN_EOF__'
+set -Eeuo pipefail
+CF=/etc/chain-bridge/config.json
+BAK=/etc/chain-bridge/config.rotate-test.bak
+[ -f "$CF" ] && [ -x /usr/local/bin/chain-xray ] || { echo "мост chain-bridge не установлен" >&2; exit 1; }
+bridge_up() { systemctl is-active --quiet chain-bridge && ss -tnH state established '( dport = :443 )' 2>/dev/null | grep -q .; }
+wait_up() { local i; for i in $(seq 1 30); do bridge_up && return 0; sleep 2; done; return 1; }
+case "${1:-}" in
+  set)
+    RNG="${2:?не передан диапазон}"
+    [[ "$RNG" =~ ^[0-9]+(-[0-9]+)?$ ]] || { echo "неверный диапазон: $RNG" >&2; exit 1; }
+    [ -f "$BAK" ] || cp -f "$CF" "$BAK"
+    NEW="${CF%.json}.next.json"
+    python3 - "$CF" "$NEW" "$RNG" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+v = sys.argv[3]
+c["outbounds"][0]["streamSettings"]["xhttpSettings"].setdefault("xmux", {})["hMaxReusableSecs"] = int(v) if v.isdigit() else v
+json.dump(c, open(sys.argv[2], "w"), indent=2)
+PY
+    chown --reference="$CF" "$NEW"; chmod --reference="$CF" "$NEW"
+    if ! /usr/local/bin/chain-xray run -test -c "$NEW" >/dev/null 2>&1; then rm -f "$NEW" "$BAK"; echo "конфиг моста с новым сроком не прошёл проверку Xray" >&2; exit 1; fi
+    mv -f "$NEW" "$CF"
+    # страховка: если проверку прервут, прежний конфиг вернётся сам через 15 минут
+    systemctl stop chain-rotate-restore.timer chain-rotate-restore.service >/dev/null 2>&1 || true
+    systemd-run --quiet --unit=chain-rotate-restore --on-active=900 /bin/bash -c "[ -f $BAK ] && mv -f $BAK $CF && systemctl restart chain-bridge" >/dev/null 2>&1 || true
+    systemctl restart chain-bridge
+    wait_up || { echo "мост не подключился с временным сроком жизни соединений" >&2; exit 2; }
+    echo "мост перезапущен: срок жизни соединений $RNG с"
+    ;;
+  restore)
+    systemctl stop chain-rotate-restore.timer chain-rotate-restore.service >/dev/null 2>&1 || true
+    [ -f "$BAK" ] || { echo "временного конфига нет: прежний уже на месте"; exit 0; }
+    mv -f "$BAK" "$CF"
+    systemctl restart chain-bridge
+    wait_up || { echo "мост не подключился после возврата прежнего конфига" >&2; exit 2; }
+    echo "прежний конфиг моста возвращён"
+    ;;
+  *) echo "использование: rotate-probe.sh set ДИАПАЗОН | restore" >&2; exit 1 ;;
+esac
+__CHAIN_EOF__
+
   # BACKEND: локальный сторож chain-watchdog (раз в минуту, в сеть ничего не отправляет), chain-restart-bridge (команда для ключа RELAY), keepalive HTTP/2 и защита моста; идемпотентно, подходит и для уже установленного моста
   cat > "$D/watchdog-install.sh" <<'__CHAIN_EOF__'
 set -Eeuo pipefail
 CF=/etc/chain-bridge/config.json
 [ -f "$CF" ] && [ -f /etc/chain-bridge/sync.conf ] && [ -x /usr/local/bin/chain-xray ] || { echo "мост chain-bridge не установлен" >&2; exit 1; }
 NEW="${CF%.json}.next.json"   # Xray определяет формат по расширению: временный файл тоже *.json
-changed=$(python3 - "$CF" "$NEW" "${1:-0}" <<'PY'
+changed=$(python3 - "$CF" "$NEW" "${1:-0}" "${2:-}" <<'PY'
 import json, re, subprocess, sys
 f = sys.argv[1]
 tc = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 0
+trot = sys.argv[4] if len(sys.argv) > 4 else ""
 c = json.load(open(f))
 changed = 0
 xm = c["outbounds"][0]["streamSettings"]["xhttpSettings"].setdefault("xmux", {})
@@ -1924,6 +1973,10 @@ if "hKeepAlivePeriod" not in xm:
 # лимит соединений моста: своё значение (в том числе заданное руками) не перезаписывается
 if tc > 0 and "maxConnections" not in xm:
     xm["maxConnections"] = tc
+    changed = 1
+# срок жизни соединения моста (случайный из диапазона); своё значение, в том числе заданное руками, не перезаписывается
+if trot and trot != "0" and "hMaxReusableSecs" not in xm:
+    xm["hMaxReusableSecs"] = int(trot) if trot.isdigit() else trot
     changed = 1
 # свои публичные адреса BACKEND — в список запретов выхода (через туннель нельзя обращаться к самому серверу по его внешнему IP)
 own = []
@@ -1954,7 +2007,7 @@ if [ "$changed" = 1 ]; then
     sleep 6
     if ! systemctl is-active --quiet chain-bridge || ! ss -tnH state established '( dport = :443 )' 2>/dev/null | grep -q .; then
       mv -f "$CF.prev" "$CF"; systemctl restart chain-bridge 2>/dev/null || true
-      echo "мост не подключился с новым лимитом соединений: возвращён прежний конфиг" >&2; exit 1
+      echo "мост не подключился с новыми параметрами соединений: возвращён прежний конфиг" >&2; exit 1
     fi
     rm -f "$CF.prev"
   else rm -f "$NEW"; echo "обновлённый конфиг моста не прошёл проверку Xray" >&2; exit 1; fi
