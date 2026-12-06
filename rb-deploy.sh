@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.33"
+RB_PART_VERSION="4.34"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -1908,49 +1908,6 @@ fi
 systemctl daemon-reload
 systemctl enable --now chain-health.timer chain-certcheck.timer chain-boot-test.timer >/dev/null 2>&1
 /usr/local/bin/chain-health || true
-__CHAIN_EOF__
-
-  # BACKEND: временная смена срока жизни соединений моста для проверки ротации (set ДИАПАЗОН) и возврат прежнего конфига (restore)
-  cat > "$D/rotate-probe.sh" <<'__CHAIN_EOF__'
-set -Eeuo pipefail
-CF=/etc/chain-bridge/config.json
-BAK=/etc/chain-bridge/config.rotate-test.bak
-[ -f "$CF" ] && [ -x /usr/local/bin/chain-xray ] || { echo "мост chain-bridge не установлен" >&2; exit 1; }
-bridge_up() { systemctl is-active --quiet chain-bridge && ss -tnH state established '( dport = :443 )' 2>/dev/null | grep -q .; }
-wait_up() { local i; for i in $(seq 1 30); do bridge_up && return 0; sleep 2; done; return 1; }
-case "${1:-}" in
-  set)
-    RNG="${2:?не передан диапазон}"
-    [[ "$RNG" =~ ^[0-9]+(-[0-9]+)?$ ]] || { echo "неверный диапазон: $RNG" >&2; exit 1; }
-    [ -f "$BAK" ] || cp -f "$CF" "$BAK"
-    NEW="${CF%.json}.next.json"
-    python3 - "$CF" "$NEW" "$RNG" <<'PY'
-import json, sys
-c = json.load(open(sys.argv[1]))
-v = sys.argv[3]
-c["outbounds"][0]["streamSettings"]["xhttpSettings"].setdefault("xmux", {})["hMaxReusableSecs"] = int(v) if v.isdigit() else v
-json.dump(c, open(sys.argv[2], "w"), indent=2)
-PY
-    chown --reference="$CF" "$NEW"; chmod --reference="$CF" "$NEW"
-    if ! /usr/local/bin/chain-xray run -test -c "$NEW" >/dev/null 2>&1; then rm -f "$NEW" "$BAK"; echo "конфиг моста с новым сроком не прошёл проверку Xray" >&2; exit 1; fi
-    mv -f "$NEW" "$CF"
-    # страховка: если проверку прервут, прежний конфиг вернётся сам через 15 минут
-    systemctl stop chain-rotate-restore.timer chain-rotate-restore.service >/dev/null 2>&1 || true
-    systemd-run --quiet --unit=chain-rotate-restore --on-active=900 /bin/bash -c "[ -f $BAK ] && mv -f $BAK $CF && systemctl restart chain-bridge" >/dev/null 2>&1 || true
-    systemctl restart chain-bridge
-    wait_up || { echo "мост не подключился с временным сроком жизни соединений" >&2; exit 2; }
-    echo "мост перезапущен: срок жизни соединений $RNG с"
-    ;;
-  restore)
-    systemctl stop chain-rotate-restore.timer chain-rotate-restore.service >/dev/null 2>&1 || true
-    [ -f "$BAK" ] || { echo "временного конфига нет: прежний уже на месте"; exit 0; }
-    mv -f "$BAK" "$CF"
-    systemctl restart chain-bridge
-    wait_up || { echo "мост не подключился после возврата прежнего конфига" >&2; exit 2; }
-    echo "прежний конфиг моста возвращён"
-    ;;
-  *) echo "использование: rotate-probe.sh set ДИАПАЗОН | restore" >&2; exit 1 ;;
-esac
 __CHAIN_EOF__
 
   # BACKEND: локальный сторож chain-watchdog (раз в минуту, в сеть ничего не отправляет), chain-restart-bridge (команда для ключа RELAY), keepalive HTTP/2 и защита моста; идемпотентно, подходит и для уже установленного моста

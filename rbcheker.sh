@@ -19,7 +19,7 @@ if [ ! -t 0 ] && [ -z "${RB_SELF:-}" ]; then
 fi
 [ -n "${RB_SELF:-}" ] && rm -f "$RB_SELF"
 
-RB_VERSION="3.2"
+RB_VERSION="3.3"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -647,6 +647,56 @@ rx() {
 }
 
 # ───────────────────────── скрипты, выполняемые на серверах ─────────────────────────
+IFS= read -r -d '' R_ROTATE <<'EOS'
+act=${1:-}
+CF=/etc/chain-bridge/config.json
+BAK=/etc/chain-bridge/config.rotate-test.bak
+[ -f "$CF" ] || { echo "конфиг моста не найден: $CF"; echo "#KV rot_nocfg=1"; exit 3; }
+up() { systemctl is-active --quiet chain-bridge && ss -tnH state established '( dport = :443 )' 2>/dev/null | grep -q .; }
+wait_up() { local i; for i in $(seq 1 30); do up && return 0; sleep 2; done; return 1; }
+case "$act" in
+  status)
+    v=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["outbounds"][0]["streamSettings"]["xhttpSettings"].get("xmux", {}).get("hMaxReusableSecs", ""))' "$CF" 2>/dev/null)
+    echo "срок жизни соединений моста (hMaxReusableSecs): ${v:-не задан}"
+    echo "#KV rot_cfg=$v"
+    ;;
+  set)
+    RNG=${2:?}
+    [[ "$RNG" =~ ^[0-9]+(-[0-9]+)?$ ]] || { echo "неверный диапазон: $RNG" >&2; exit 1; }
+    [ -f "$BAK" ] || cp -f "$CF" "$BAK"
+    NEW="${CF%.json}.next.json"
+    python3 - "$CF" "$NEW" "$RNG" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+v = sys.argv[3]
+c["outbounds"][0]["streamSettings"]["xhttpSettings"].setdefault("xmux", {})["hMaxReusableSecs"] = int(v) if v.isdigit() else v
+json.dump(c, open(sys.argv[2], "w"), indent=2)
+PY
+    chown --reference="$CF" "$NEW"; chmod --reference="$CF" "$NEW"
+    if ! /usr/local/bin/chain-xray run -test -c "$NEW" >/dev/null 2>&1; then rm -f "$NEW" "$BAK"; echo "конфиг моста с временным сроком не прошёл проверку Xray" >&2; exit 1; fi
+    mv -f "$NEW" "$CF"
+    # страховка: если проверку прервут, прежний конфиг вернётся сам через 15 минут
+    systemctl stop chain-rotate-restore.timer chain-rotate-restore.service >/dev/null 2>&1 || true
+    systemd-run --quiet --unit=chain-rotate-restore --on-active=900 /bin/bash -c "[ -f $BAK ] && mv -f $BAK $CF && systemctl restart chain-bridge" >/dev/null 2>&1 || true
+    systemctl restart chain-bridge
+    wait_up || { echo "мост не подключился с временным сроком жизни соединений" >&2; exit 2; }
+    echo "мост перезапущен: временный срок жизни соединений $RNG с"
+    ;;
+  restore)
+    systemctl stop chain-rotate-restore.timer chain-rotate-restore.service >/dev/null 2>&1 || true
+    [ -f "$BAK" ] || { echo "временного конфига нет: прежний уже на месте"; exit 0; }
+    mv -f "$BAK" "$CF"
+    systemctl restart chain-bridge
+    wait_up || { echo "мост не подключился после возврата прежнего конфига" >&2; exit 2; }
+    echo "прежний конфиг моста возвращён"
+    ;;
+  peers)
+    ss -tnH state established '( dport = :443 )' 2>/dev/null | awk -v p="${2:-}" 'index($4, p ":") == 1 { print $3 }' | sort -u
+    ;;
+  *) echo "неизвестное действие: $act" >&2; exit 1 ;;
+esac
+EOS
+
 IFS= read -r -d '' R_SURVEY <<'EOS'
 role=$1
 dev=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);exit}}')
@@ -1367,11 +1417,9 @@ f_probe() {
 }
 
 # Настоящий клиентский путь: клиентский Xray по ссылке vless:// проходит XHTTP/TLS на relay → backend → интернет. Ссылка нигде не выводится и не сохраняется.
-f_client_chain() {
-  local backend=$1 streams=$2 xray tmp pid="" port=21485 asset ip lat code i rnd order pth u d sN uN
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/rbchain.XXXXXX" 2>/dev/null || mktemp -d)
-  cc_done() { [ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$tmp"; }
-  have python3 && python3 -c 'import json, urllib.parse' 2>/dev/null || { echo "нужен python3: тест настоящего пути пропущен"; echo "#KV cc_skipped=1"; cc_done; return 0; }
+# Клиентский Xray для проверок настоящего пути: из PATH или скачанный во временную папку $1. Печатает путь, сообщения идут в stderr; код 1 — Xray получить не удалось
+cc_xray_get() {
+  local tmp=$1 xray asset
   xray=$(command -v xray 2>/dev/null)
   if [ -z "$xray" ]; then
     case "$(uname -s)-$(uname -m)" in
@@ -1379,14 +1427,18 @@ f_client_chain() {
       Linux-x86_64) asset=Xray-linux-64.zip ;; Linux-aarch64 | Linux-arm64) asset=Xray-linux-arm64-v8a.zip ;;
       MINGW* | MSYS* | CYGWIN*) asset=Xray-windows-64.zip ;; *) asset="" ;;
     esac
-    if [ -z "$asset" ] || ! have unzip; then echo "нет готового Xray для этой системы или нет unzip: установите xray в PATH и повторите"; echo "#KV cc_skipped=1"; cc_done; return 0; fi
-    echo "скачивание клиентского Xray ($asset) с github.com/XTLS/Xray-core во временную папку"
-    if ! curl -fsSL -m 180 -o "$tmp/x.zip" "https://github.com/XTLS/Xray-core/releases/latest/download/$asset" 2>/dev/null || ! unzip -o -q "$tmp/x.zip" -d "$tmp/xr" 2>/dev/null; then echo "не удалось скачать или распаковать Xray"; echo "#KV cc_skipped=1"; cc_done; return 0; fi
+    if [ -z "$asset" ] || ! have unzip; then echo "нет готового Xray для этой системы или нет unzip: установите xray в PATH и повторите" >&2; return 1; fi
+    echo "скачивание клиентского Xray ($asset) с github.com/XTLS/Xray-core во временную папку" >&2
+    if ! curl -fsSL -m 180 -o "$tmp/x.zip" "https://github.com/XTLS/Xray-core/releases/latest/download/$asset" 2>/dev/null || ! unzip -o -q "$tmp/x.zip" -d "$tmp/xr" 2>/dev/null; then echo "не удалось скачать или распаковать Xray" >&2; return 1; fi
     xray=$(ls "$tmp/xr/xray" "$tmp/xr/xray.exe" 2>/dev/null | head -n1); chmod +x "$xray" 2>/dev/null
   fi
-  "$xray" version >/dev/null 2>&1 || { echo "Xray не запускается"; echo "#KV cc_skipped=1"; cc_done; return 0; }
-  echo "клиентский Xray: $("$xray" version 2>/dev/null | head -n1)"
-  python3 - "$CLIENT_LINK" "$port" "$tmp/c.json" <<'PY' || { echo "ссылка не разобрана (поддерживаются vless:// с xhttp, tcp, ws, grpc; tls или reality)"; echo "#KV cc_skipped=1"; cc_done; return 0; }
+  "$xray" version >/dev/null 2>&1 || { echo "Xray не запускается" >&2; return 1; }
+  echo "клиентский Xray: $("$xray" version 2>/dev/null | head -n1)" >&2
+  printf '%s' "$xray"
+}
+# Конфиг клиентского Xray (SOCKS на 127.0.0.1:$2) по ссылке vless:// $1 → файл $3
+cc_cfg_make() {
+  python3 - "$1" "$2" "$3" <<'PY'
 import json, sys, urllib.parse as u
 link, port, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 x = u.urlparse(link)
@@ -1414,6 +1466,15 @@ cfg = {"log": {"loglevel": "warning"},
        "outbounds": [{"protocol": "vless", "settings": vs, "streamSettings": st}]}
 json.dump(cfg, open(out, "w"))
 PY
+}
+
+f_client_chain() {
+  local backend=$1 streams=$2 xray tmp pid="" port=21485 asset ip lat code i rnd order pth u d sN uN
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/rbchain.XXXXXX" 2>/dev/null || mktemp -d)
+  cc_done() { [ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$tmp"; }
+  have python3 && python3 -c 'import json, urllib.parse' 2>/dev/null || { echo "нужен python3: тест настоящего пути пропущен"; echo "#KV cc_skipped=1"; cc_done; return 0; }
+  xray=$(cc_xray_get "$tmp") || { echo "#KV cc_skipped=1"; cc_done; return 0; }
+  cc_cfg_make "$CLIENT_LINK" "$port" "$tmp/c.json" || { echo "ссылка не разобрана (поддерживаются vless:// с xhttp, tcp, ws, grpc; tls или reality)"; echo "#KV cc_skipped=1"; cc_done; return 0; }
   "$xray" run -c "$tmp/c.json" >"$tmp/x.log" 2>&1 </dev/null &
   pid=$!
   sleep 3
@@ -1451,6 +1512,65 @@ PY
   [ -n "$sN" ] && echo "#KV cc_downN=$(mbq "$sN")"
   [ -n "$uN" ] && echo "#KV cc_upN=$(mbq "$uN")"
   cc_done
+}
+
+# Ротация соединений моста. cfg — только прочитать срок жизни соединений из конфига BACKEND; test — ещё и проверить на практике:
+# на BACKEND временно ставится короткий срок $3, по настоящему клиентскому пути идут медленные загрузка и выгрузка, параллельно открываются новые потоки;
+# прежний конфиг возвращается всегда (при прерывании — по ловушке, на BACKEND есть страховочный таймер на 15 минут)
+f_rotate_chain() {
+  local mode=$1 relay=$2 rng=$3 size=24000000 rate=200k port=21486 tmp pid="" xray applied=0 ip i=0 n0 n1 newc tot=0 bad=0 pd pu dc="" ds=0 uc="" us=0 okd=0 oku=0 pass=1 P
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/rbrot.XXXXXX" 2>/dev/null || mktemp -d)
+  rr_restore() { local rc; rx bs R_ROTATE restore; rc=$?; [ $rc -eq 0 ] && applied=0; return $rc; }
+  rr_done() { [ -n "$pid" ] && kill "$pid" 2>/dev/null; [ "$applied" = 1 ] && rr_restore >/dev/null 2>&1; rm -rf "$tmp"; }
+  trap 'echo "прервано: возвращаю прежний конфиг моста"; rr_done; exit 130' INT TERM
+  echo "— срок жизни соединений моста в конфиге BACKEND"
+  rx bs R_ROTATE status || { echo "#KV rot_skipped=1"; rr_done; return 0; }
+  if [ "$mode" != test ]; then rr_done; return 0; fi
+  have python3 && have curl || { echo "нужны python3 и curl: проверка ротации пропущена"; echo "#KV rot_skipped=1"; rr_done; return 0; }
+  xray=$(cc_xray_get "$tmp") || { echo "#KV rot_skipped=1"; rr_done; return 0; }
+  cc_cfg_make "$CLIENT_LINK" "$port" "$tmp/c.json" || { echo "ссылка не разобрана: проверка ротации пропущена"; echo "#KV rot_skipped=1"; rr_done; return 0; }
+  P="socks5h://127.0.0.1:$port"
+  echo "— на BACKEND временно ставится срок жизни соединений $rng с, мост перезапускается"
+  applied=1
+  if ! rx bs R_ROTATE set "$rng"; then
+    echo "не удалось применить временный срок: прежний конфиг моста возвращается"
+    rr_restore; echo "#KV rot_skipped=1"; rr_done; return 0
+  fi
+  "$xray" run -c "$tmp/c.json" >"$tmp/x.log" 2>&1 </dev/null &
+  pid=$!
+  sleep 3
+  ip=$(curl -4 -s --max-time 25 -x "$P" https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
+  if [ -z "$ip" ]; then
+    echo "клиентский путь не отвечает после перезапуска моста: проверка прервана"
+    rr_restore; echo "#KV rot_skipped=1"; rr_done; return 0
+  fi
+  rx bs R_ROTATE peers "$relay" >"$tmp/seen" 2>/dev/null; n0=$(wc -l <"$tmp/seen" | tr -d ' ')
+  echo "— по клиентскому пути идут загрузка и выгрузка по $size байт (около 2 минут), каждые 10 с открывается новый поток; соединений моста в начале: $n0"
+  curl -s -o /dev/null -m 220 --limit-rate "$rate" -x "$P" -w '%{http_code} %{size_download}' "https://speed.cloudflare.com/__down?bytes=$size" >"$tmp/down" 2>/dev/null &
+  pd=$!
+  head -c "$size" /dev/zero 2>/dev/null | curl -s -o /dev/null -m 220 --limit-rate "$rate" -x "$P" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} %{size_upload}' 'https://speed.cloudflare.com/__up' >"$tmp/up" 2>/dev/null &
+  pu=$!
+  while kill -0 "$pd" 2>/dev/null || kill -0 "$pu" 2>/dev/null; do
+    sleep 10; i=$((i + 1))
+    rx bs R_ROTATE peers "$relay" >>"$tmp/seen" 2>/dev/null
+    tot=$((tot + 1))
+    [ "$(curl -s -o /dev/null -m 20 -w '%{http_code}' -x "$P" https://www.google.com/generate_204 2>/dev/null)" = 204 ] || bad=$((bad + 1))
+  done
+  wait "$pd" "$pu" 2>/dev/null || true
+  kill "$pid" 2>/dev/null; pid=""
+  n1=$(sort -u "$tmp/seen" | wc -l | tr -d ' '); newc=$((n1 - n0))
+  echo "— возврат прежнего конфига моста"
+  if ! rr_restore; then echo "ВНИМАНИЕ: прежний конфиг моста не вернулся сразу; он вернётся сам в течение 15 минут"; fi
+  read -r dc ds <"$tmp/down" 2>/dev/null || true; read -r uc us <"$tmp/up" 2>/dev/null || true
+  [ "${dc:-}" = 200 ] && [ "${ds:-0}" -ge "$size" ] 2>/dev/null && okd=1
+  [ "${uc:-}" = 200 ] && [ "${us:-0}" -ge "$size" ] 2>/dev/null && oku=1
+  if [ $okd = 1 ]; then echo "загрузка дошла целиком (${ds} байт)"; else echo "загрузка не дошла: HTTP ${dc:-нет ответа}, получено ${ds:-0} из $size байт"; pass=0; fi
+  if [ $oku = 1 ]; then echo "выгрузка дошла целиком (${us} байт)"; else echo "выгрузка не дошла: HTTP ${uc:-нет ответа}, отправлено ${us:-0} из $size байт"; pass=0; fi
+  if [ "$bad" -eq 0 ]; then echo "новые потоки во время ротации: открылись все ($tot из $tot)"; else echo "новые потоки во время ротации: не открылись $bad из $tot"; pass=0; fi
+  if [ "$newc" -ge 1 ]; then echo "ротация наблюдалась: за время проверки появилось новых соединений моста: $newc"
+  else echo "ротация не замечена: новых соединений моста нет; результат по загрузкам не показателен"; pass=0; fi
+  echo "#KV rot_run=1"; echo "#KV rot_pass=$pass"; echo "#KV rot_new=$newc"; echo "#KV rot_bad=$bad"; echo "#KV rot_tot=$tot"; echo "#KV rot_down=$okd"; echo "#KV rot_up=$oku"
+  rr_done
 }
 
 # Прямые пробы клиента к BACKEND: ICMP, TCP на несколько портов (открыт, отказ RST или тишина), трасса TCP. Результат сопоставляется с захватом на BACKEND.
@@ -1546,6 +1666,18 @@ ask_link() {
   case "$CLIENT_LINK" in vless://* | "") : ;; *) echo "  ${BYLW}▲${R} ссылка должна начинаться с vless://: пропущено"; CLIENT_LINK="" ;; esac
 }
 
+# проверка ротации соединений моста: временно меняет конфиг BACKEND и дважды перезапускает мост; спрашивается только при ссылке клиента и адресе BACKEND (RB_ROTATE_TEST=1 включает, 0 отключает)
+ask_rotate() {
+  ROTATE_TEST="${RB_ROTATE_TEST:-}"
+  if [ -z "$ROTATE_TEST" ] && [ -n "${CLIENT_LINK:-}" ] && [ -n "$BACKEND_IP" ] && [ "$HAVE_KEY" -eq 1 ]; then
+    local ans
+    printf '  %sПроверка ротации соединений моста%s %s(на время теста меняет срок жизни соединений на BACKEND и дважды перезапускает мост, потом возвращает прежний конфиг; Enter — нет, y — да)%s: ' "$B" "$R" "$D" "$R"
+    IFS= read -r ans </dev/tty || ans=""
+    case "$ans" in y | Y | д | Д) ROTATE_TEST=1 ;; *) ROTATE_TEST=0 ;; esac
+  fi
+  ROTATE_TEST="${ROTATE_TEST:-0}"
+}
+
 # ───────────────────────── приветствие и ввод ─────────────────────────
 echo
 printf '  '; grad_text "rbcheker"; printf '  %sv%s%s\n' "$D" "$RB_VERSION" "$R"
@@ -1632,6 +1764,7 @@ have ssh || { [ $HAVE_KEY -eq 1 ] && warnm "ssh не найден: провер�
 
 ask_link
 ask_ext
+ask_rotate
 
 # ───────────────────────── 1. параметры и доступ ─────────────────────────
 report_start
@@ -1915,6 +2048,18 @@ if [ -n "${CLIENT_LINK:-}" ]; then
   note "Клиентский Xray с вашей ссылкой проходит весь путь клиент → RELAY:443 → BACKEND → интернет: так ходит реальный трафик (в отличие от SSH-замеров и прямого пути к Cloudflare выше)."
   run "Клиентский Xray: настоящий путь, задержка и скорость (медианы)" "f_client_chain \"$BACKEND_IP\" \"$ADAPT_STREAMS\"" "xray (клиент) → vless://… (ссылка скрыта) → speed.cloudflare.com" '^(клиентский|скачивание|выходной|задержка|по настоящему|нужен|ссылка|не удалось|нет готового|Xray)'
   cp "$RT_OUT" "$TMPD/cc.out" 2>/dev/null
+fi
+
+if [ $BACKEND_OK -eq 1 ]; then
+  section "Ротация соединений моста BACKEND → RELAY"
+  if [ "${ROTATE_TEST:-0}" = 1 ] && [ -n "${CLIENT_LINK:-}" ]; then
+    note "На BACKEND временно ставится срок жизни соединений ${ROT_TEST_RANGE:-30-50} с (мост перезапустится дважды); по настоящему клиентскому пути идут медленные загрузка и выгрузка, параллельно открываются новые потоки. Прежний конфиг возвращается всегда."
+    run "Ротация моста: загрузки и новые потоки во время смены соединений" "f_rotate_chain test \"$RELAY_IP\" \"${ROT_TEST_RANGE:-30-50}\"" "xray (клиент) → vless://… (ссылка скрыта); на BACKEND: временный hMaxReusableSecs" '^(—|срок|мост|загрузка|выгрузка|новые|ротация|клиент|прежний|ВНИМАНИЕ|не удалось|нужны|ссылка|прервано|нет готового|Xray)'
+  else
+    note "Только чтение конфига моста. Активная проверка включается ответом «y» на вопрос в начале (нужна ссылка клиента) или переменной RB_ROTATE_TEST=1."
+    run "Срок жизни соединений моста (чтение конфига BACKEND)" "f_rotate_chain cfg \"$RELAY_IP\" \"\"" "ssh root@backend: hMaxReusableSecs в конфиге моста" '^(срок|конфиг)'
+  fi
+  cp "$RT_OUT" "$TMPD/rot.out" 2>/dev/null
 fi
 
 # ───────────────────────── 4–6. серверы изнутри ─────────────────────────
@@ -2435,6 +2580,19 @@ analyze() {
     if [ "$rtot" -ge 2 ]; then fnd 2 client "Передачи по 1 МБ на прямом пути к Cloudflare сорвались ${rtot} раз из 6 (вниз ${rbd:-0}, вверх ${rbu:-0}): канал или путь портят либо обрывают соединения. Повторите без Wi-Fi и VPN; если повторяется, проблема у провайдера клиента."
     elif [ "$rtot" -eq 1 ]; then fnd 1 client "Одна передача из 6 (1 МБ) сорвалась на прямом пути к Cloudflare и не повторилась. Сигнал слабый, но его стоит перепроверить повторным прогоном."
     else fnd 0 client "Повторные передачи по 1 МБ вниз и вверх прошли без ошибок (6 из 6)."; fi
+  fi
+  # ---- ротация соединений моста ----
+  if [ -s "$TMPD/rot.out" ] && [ -z "$(kvget "$TMPD/rot.out" rot_nocfg)" ] && [ -z "$(kvget "$TMPD/rot.out" rot_skipped)" ]; then
+    local rcfg rrun rpass rnew rbad rtot
+    rcfg=$(kvget "$TMPD/rot.out" rot_cfg); rrun=$(kvget "$TMPD/rot.out" rot_run); rpass=$(kvget "$TMPD/rot.out" rot_pass)
+    rnew=$(kvn "$TMPD/rot.out" rot_new); rbad=$(kvn "$TMPD/rot.out" rot_bad); rtot=$(kvn "$TMPD/rot.out" rot_tot)
+    seg_touch chain
+    if [ -z "$rcfg" ]; then fnd 1 chain "У моста не задан срок жизни соединений (hMaxReusableSecs): соединения BACKEND → RELAY живут бессрочно, а ровная долгоживущая форма трафика заметнее. Включается в ratburrow.sh переменной TUNNEL_ROTATE через «Обновить компоненты»."
+    else fnd 0 chain "У моста задан срок жизни соединений: ${rcfg} с, соединения ротируются."; fi
+    if [ "$rrun" = 1 ]; then
+      if [ "$rpass" = 1 ]; then fnd 0 chain "Проверка ротации пройдена: загрузка и выгрузка по 24 МБ дошли целиком, новые потоки открылись без ошибок (${rtot:-0} из ${rtot:-0}), новых соединений моста за время проверки: ${rnew:-0}."
+      else fnd 2 chain "Проверка ротации не пройдена: передачи дошли не целиком, новые потоки открывались с ошибками (${rbad:-0} из ${rtot:-0}) или ротация не наблюдалась (новых соединений ${rnew:-0}). Детали выше; ротацию в боевом режиме лучше отключить (TUNNEL_ROTATE=0)."; fi
+    fi
   fi
   # ---- настоящий клиентский путь (по ссылке) ----
   if [ -s "$TMPD/cc.out" ] && [ -z "$(kvget "$TMPD/cc.out" cc_skipped)" ]; then
