@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.32"
+RB_VERSION="4.33"
 NAME="RatBurrow"
 
 set -u
@@ -33,6 +33,15 @@ TUNNEL_BAD=""
 case "$TUNNEL_CONNECTIONS" in ''|*[!0-9]*) TUNNEL_BAD="$TUNNEL_CONNECTIONS"; TUNNEL_CONNECTIONS=8 ;; esac
 if [ "$TUNNEL_CONNECTIONS" -ne 0 ] && { [ "$TUNNEL_CONNECTIONS" -lt 2 ] || [ "$TUNNEL_CONNECTIONS" -gt 16 ]; }; then TUNNEL_BAD="$TUNNEL_CONNECTIONS"; TUNNEL_CONNECTIONS=8; fi
 export TUNNEL_CONNECTIONS
+TUNNEL_ROTATE="${TUNNEL_ROTATE:-1200-3000}"   # срок жизни TCP-соединения моста, секунды: «А-Б» (случайный из диапазона) или одно число; 0 — не ограничивать. После срока соединению не назначаются новые запросы, а закрывается оно, когда закончится последний идущий (загрузки не обрываются). Верхняя граница не выше 3300: nginx сам закрывает соединения старше часа
+TUNNEL_ROT_BAD=""
+if [ "$TUNNEL_ROTATE" != 0 ]; then
+  if [[ "$TUNNEL_ROTATE" =~ ^([0-9]+)(-([0-9]+))?$ ]]; then
+    _ra=${BASH_REMATCH[1]}; _rb=${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}
+    if [ "$_ra" -lt 60 ] || [ "$_rb" -gt 3300 ] || [ "$_ra" -gt "$_rb" ]; then TUNNEL_ROT_BAD="$TUNNEL_ROTATE"; TUNNEL_ROTATE="1200-3000"; fi
+  else TUNNEL_ROT_BAD="$TUNNEL_ROTATE"; TUNNEL_ROTATE="1200-3000"; fi
+fi
+export TUNNEL_ROTATE
 TOTAL=12
 STEP=0
 SUB=0; SUBL=""; INFO=""
@@ -968,6 +977,7 @@ menu() {
   if [ $has -eq 1 ] && [ "$role" != backend ] && [ "${XRAY_MISMATCH:-0}" = 1 ]; then   # только если версии Xray на серверах различаются
     keys+=(update-xray); labels+=("Обновить Xray на обоих серверах: версии различаются (проба на BACKEND, откат при неудаче)")
   fi
+  if [ $has -eq 1 ] && [ "$role" != backend ]; then keys+=(rotate-test); labels+=("Проверить ротацию соединений моста (мост перезапустится дважды)"); fi
   if [ $has -eq 1 ]; then keys+=(commands); labels+=("Служебные команды"); fi
   if [ $has -eq 1 ]; then keys+=(uninstall); labels+=("Откат"); fi   # «Откат» всегда последний пункт
   echo
@@ -1100,7 +1110,7 @@ chain_load() {  # читает результат chain_inbounds в переме
 
 # мост BACKEND: установка и запуск
 backend_bridge() {
-  rscript "$TMPD/bridge-install.sh" "$RELAY_IP" "$DOMAIN" "$TUNNEL_PATH" "$TUNNEL_UUID" "$VER_PATH" "${TUNNEL_OBFS:-0}" "$XRAY_VER" "$TUNNEL_CONNECTIONS" &&
+  rscript "$TMPD/bridge-install.sh" "$RELAY_IP" "$DOMAIN" "$TUNNEL_PATH" "$TUNNEL_UUID" "$VER_PATH" "${TUNNEL_OBFS:-0}" "$XRAY_VER" "$TUNNEL_CONNECTIONS" "$TUNNEL_ROTATE" &&
     rscript "$TMPD/bridge-tools.sh"
 }
 
@@ -1487,7 +1497,7 @@ run_install() {
   section "BACKEND: мост Xray"
   xray_pick_ver
   step_run "Установка Xray $XRAY_VER (проверка SHA-256), запуск chain-bridge, инструменты обновления" backend_bridge || die "мост не запустился (journalctl -u chain-bridge на BACKEND)"
-  step_run "Сторож моста, keepalive HTTP/2, защита моста" rscript "$TMPD/watchdog-install.sh" "$TUNNEL_CONNECTIONS" || warn "сторож моста установлен не полностью (см. лог)"
+  step_run "Сторож моста, keepalive HTTP/2, защита моста" rscript "$TMPD/watchdog-install.sh" "$TUNNEL_CONNECTIONS" "$TUNNEL_ROTATE" || warn "сторож моста установлен не полностью (см. лог)"
   step_run "BACKEND: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" rscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти на BACKEND применены не полностью (см. лог)"
   step_run "SSH-ключ RELAY для перезапуска моста (разрешена только эта команда)" setup_restart_key || warn "ключ для перезапуска моста не настроен (см. лог): RELAY не сможет сам перезапустить мост"
   [ -z "$JUMP_IP" ] || warn "RELAY не достучался до BACKEND напрямую: ключ проверен через JumpHost, а самостоятельный перезапуск моста с RELAY заработает, когда прямой SSH восстановится"
@@ -1636,6 +1646,7 @@ _run_component_update() {
   info "RELAY: nginx перезапустится с MALLOC_* (иначе память воркера раздувается до сотен МБ из-за фрагментации heap) и окном HTTP/2 2 МБ на поток (вместо 4 МБ), кадрами 16 КБ и буфером чтения 64 КБ для XHTTP: соединения оборвутся на несколько секунд"
   info "RELAY и BACKEND: fq на сетевом интерфейсе (BBR без fq работает без pacing; поднимается и при загрузке), кольцо приёма сетевой карты на максимум при загрузке"
   info "RELAY и BACKEND: zram-своп, потолок TCP-памяти и размеров сокетных буферов, защита x-ui, Xray и моста от OOM с автоперезапуском (лимиты и earlyoom версии 4.16 убираются); в инбаунде пользователей сервер буферизует не более 12 POST вне очереди вместо 30"
+  [ "$TUNNEL_ROTATE" = 0 ] || info "BACKEND: соединениям моста задаётся случайный срок жизни $TUNNEL_ROTATE с (если его ещё нет в конфиге моста); мост перезапустится один раз, идущие загрузки после этого не обрываются"
   info "пользователи, пути клиентов, подписка и сертификат не меняются; 3x-ui перезапустится один раз (потоки оборвутся на несколько секунд, мост переподключится сам)"
   confirm "Обновить компоненты?" || { echo "  Отменено."; return 0; }
   section "Подключение к BACKEND"
@@ -1652,7 +1663,7 @@ _run_component_update() {
   step_run "RELAY: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" net_tune_install || warn "fq на RELAY не применён (см. лог)"
   section "BACKEND"
   step_run "Инструменты моста (chain-update-bridge записывает версию Xray)" rscript "$TMPD/bridge-tools.sh" || die "инструменты моста не обновлены (см. лог)"
-  step_run "Сторож моста (запоминает версию Xray) и команда «версия» для RELAY" rscript "$TMPD/watchdog-install.sh" "$TUNNEL_CONNECTIONS" || die "BACKEND не обновлён (см. лог)"
+  step_run "Сторож моста (запоминает версию Xray) и команда «версия» для RELAY" rscript "$TMPD/watchdog-install.sh" "$TUNNEL_CONNECTIONS" "$TUNNEL_ROTATE" || die "BACKEND не обновлён (см. лог)"
   step_run "BACKEND: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск); мост перезапустится" rscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти на BACKEND применены не полностью (см. лог)"
   step_run "BACKEND: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" rscript "$TMPD/net-tune.sh" || warn "fq на BACKEND не применён (см. лог)"
   section "Скорость отправки"
@@ -1800,6 +1811,106 @@ selftest_retry() {  # сквозная проверка с тремя попыт
     sleep 5
   done
   return 1
+}
+ROT_SET=0
+rotate_restore() {  # возврат прежнего конфига моста после проверки (безопасно вызывать повторно)
+  [ "${ROT_SET:-0}" = 1 ] || return 0
+  rscript "$TMPD/rotate-probe.sh" restore >>"$LOG" 2>&1 && { ROT_SET=0; return 0; }
+  return 1
+}
+run_rotate_test() { maint_on; _run_rotate_test; local rc=$?; maint_off; return $rc; }
+_run_rotate_test() {
+  INSTALL_KIND="chain"
+  if [ "$(marker_get ROLE)" = backend ]; then fail "этот сервер — BACKEND: проверку запускают на RELAY"; return 1; fi
+  if [ -z "${DOMAIN:-}" ] || [ ! -f /etc/nginx/sites-available/xpn.conf ]; then
+    fail "не найдены данные установки: проверка возможна только на RELAY, настроенном этим скриптом"; return 1
+  fi
+  local rng="${ROT_TEST_RANGE:-30-50}" size=24000000 rate=200k peer xray cfg T P pd pu i n0 n1 newc tot bad
+  echo
+  echo "${B}Проверка ротации соединений моста${R}"
+  thin
+  info "на BACKEND временно ставится срок жизни соединений $rng с (вместо $TUNNEL_ROTATE), мост перезапускается"
+  info "около 2 минут через временного клиента идут медленная загрузка и выгрузка по ${size} байт; параллельно каждые несколько секунд открываются новые потоки"
+  info "проверяется, что загрузка и выгрузка дошли целиком, пока соединения моста менялись, а новые потоки открывались без ошибок"
+  info "после проверки прежний конфиг моста возвращается; если проверку прервут, он вернётся сам через 15 минут"
+  confirm "Запустить проверку? Потоки оборвутся на несколько секунд при каждом перезапуске моста" || { echo "  Отменено."; return 0; }
+  section "Подключение к BACKEND"
+  ask_backend
+  [ "${LOCAL_BACKEND:-0}" = 1 ] || ssh_connect
+  make_scripts
+  load_user_id || { fail "не удалось прочитать клиента из базы 3x-ui"; return 1; }
+  xray=$(ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | grep -v '\.prev$' | head -n1)
+  [ -x "$xray" ] || { fail "Xray из 3x-ui не найден"; return 1; }
+  peer="$BACKEND_IP"; [ "${LOCAL_BACKEND:-0}" = 1 ] && peer="$RELAY_IP"
+  trap 'echo; warn "прервано: возвращаю прежний конфиг моста"; [ -n "${SELFTEST_PID:-}" ] && kill "$SELFTEST_PID" >/dev/null 2>&1; rotate_restore; exit 130' INT TERM
+  section "Временный срок жизни соединений"
+  ROT_SET=1
+  if ! step_run "BACKEND: срок жизни соединений моста $rng с, перезапуск моста" rscript "$TMPD/rotate-probe.sh" set "$rng"; then
+    rotate_restore; fail "мост не подключился с временным сроком: прежний конфиг возвращён"; return 1
+  fi
+  wait_bridge || { rotate_restore; fail "мост не подключился к RELAY"; return 1; }
+  T="$TMPD/rot"; mkdir -p "$T"; P="socks5h://127.0.0.1:$SELFTEST_PORT"; cfg="$TMPD/rottest.json"
+  python3 - "$DOMAIN" "$CHAIN_USER_ID" "$SELFTEST_PORT" "$cfg" <<'PY' || { rotate_restore; fail "не удалось подготовить временного клиента"; return 1; }
+import json, sqlite3, sys
+domain, uid, port, out = sys.argv[1:5]
+db = sqlite3.connect("/etc/x-ui/x-ui.db")
+st = db.execute("select stream_settings from inbounds where port = 21443 limit 1").fetchone()[0]
+xh = json.loads(st)["xhttpSettings"]
+json.dump({"log": {"loglevel": "warning"},
+           "inbounds": [{"tag": "s", "listen": "127.0.0.1", "port": int(port), "protocol": "socks", "settings": {"udp": False}}],
+           "outbounds": [{"tag": "p", "protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, "id": uid, "encryption": "none"},
+                          "streamSettings": {"network": "xhttp", "security": "tls",
+                                             "tlsSettings": {"serverName": domain, "fingerprint": "chrome", "alpn": ["h2"]},
+                                             "xhttpSettings": xh}}]}, open(out, "w"))
+PY
+  "$xray" run -c "$cfg" >"$T/client.log" 2>&1 </dev/null &
+  SELFTEST_PID=$!
+  sleep 2
+  section "Трафик во время ротации"
+  ss_peers() { ss -tnH state established '( sport = :443 )' 2>/dev/null | awk -v p="$peer" 'index($4, p ":") == 1 { print $4 }' | sort -u; }
+  ss_peers >"$T/seen"; n0=$(wc -l <"$T/seen" | tr -d ' ')
+  info "соединений моста в начале: $n0"
+  curl -4 -s -o /dev/null -m 220 --limit-rate "$rate" -x "$P" -w '%{http_code} %{size_download}' "https://speed.cloudflare.com/__down?bytes=$size" >"$T/down" 2>/dev/null &
+  pd=$!
+  head -c "$size" /dev/zero | curl -4 -s -o /dev/null -m 220 --limit-rate "$rate" -x "$P" -X POST -H 'Content-Type: application/octet-stream' --data-binary @- -w '%{http_code} %{size_upload}' 'https://speed.cloudflare.com/__up' >"$T/up" 2>/dev/null &
+  pu=$!
+  tot=0; bad=0; i=0
+  while kill -0 "$pd" 2>/dev/null || kill -0 "$pu" 2>/dev/null; do
+    sleep 5; i=$((i + 1))
+    ss_peers >>"$T/seen"
+    if [ $((i % 2)) -eq 0 ]; then
+      tot=$((tot + 1))
+      [ "$(curl -s -o /dev/null -m 20 -w '%{http_code}' -x "$P" https://www.google.com/generate_204 2>/dev/null)" = 204 ] || bad=$((bad + 1))
+    fi
+    [ $((i % 6)) -eq 0 ] && info "$((i * 5)) с: соединений моста за время проверки $(sort -u "$T/seen" | wc -l | tr -d ' '), новых потоков открыто $tot, ошибок $bad"
+  done
+  wait "$pd" "$pu" 2>/dev/null || true
+  kill "$SELFTEST_PID" >/dev/null 2>&1 || true; SELFTEST_PID=""
+  n1=$(sort -u "$T/seen" | wc -l | tr -d ' '); newc=$((n1 - n0))
+  section "Возврат прежнего конфига моста"
+  if step_run "BACKEND: прежний конфиг моста, перезапуск" rotate_restore; then ROT_SET=0
+  else warn "прежний конфиг моста не вернулся: он вернётся сам в течение 15 минут (или запустите проверку ещё раз и дайте ей завершиться)"; fi
+  wait_bridge || warn "мост не подключился после возврата конфига"
+  trap 'echo; warn "прервано"; exit 130' INT TERM
+  local dc ds uc us okd=0 oku=0 okr=0 verdict=0
+  read -r dc ds <"$T/down" 2>/dev/null || true; read -r uc us <"$T/up" 2>/dev/null || true
+  [ "${dc:-}" = 200 ] && [ "${ds:-0}" -ge "$size" ] && okd=1
+  [ "${uc:-}" = 200 ] && [ "${us:-0}" -ge "$size" ] && oku=1
+  [ "$newc" -ge 1 ] && okr=1
+  section "Итог проверки"
+  if [ $okd = 1 ]; then ok "загрузка дошла целиком (${ds} байт)"; else fail "загрузка не дошла: HTTP ${dc:-нет ответа}, получено ${ds:-0} из $size байт"; verdict=1; fi
+  if [ $oku = 1 ]; then ok "выгрузка дошла целиком (${us} байт)"; else fail "выгрузка не дошла: HTTP ${uc:-нет ответа}, отправлено ${us:-0} из $size байт"; verdict=1; fi
+  if [ "$bad" -eq 0 ]; then ok "новые потоки во время ротации: $tot из $tot открылись"; else fail "новые потоки: не открылись $bad из $tot"; verdict=1; fi
+  if [ $okr = 1 ]; then ok "ротация наблюдалась: за время проверки появилось новых соединений моста: $newc"
+  else warn "ротация не замечена: новых соединений моста нет (срок $rng с, проверка шла около $((i * 5)) с); результат по загрузкам не показателен"; verdict=1; fi
+  echo
+  if [ $verdict = 0 ]; then
+    ok "ротация соединений моста не обрывает идущие загрузки; боевой срок: $TUNNEL_ROTATE с"
+  else
+    warn "проверка не пройдена полностью: ротацию в боевом режиме лучше отключить (TUNNEL_ROTATE=0 при «Обновить компоненты») и приложить лог $LOG"
+  fi
+  echo
+  return 0
 }
 run_update_xray() { maint_on; _run_update_xray "$@"; local rc=$?; maint_off; return $rc; }
 _run_update_xray() {
@@ -2097,6 +2208,7 @@ main() {
   load_parts
   [ -z "$XMUX_BAD" ] || warn "XMUX_CONNECTIONS=$XMUX_BAD вне диапазона 1-16: использую 4"
   [ -z "$TUNNEL_BAD" ] || warn "TUNNEL_CONNECTIONS=$TUNNEL_BAD вне диапазона 0 или 2-16: использую 8"
+  [ -z "$TUNNEL_ROT_BAD" ] || warn "TUNNEL_ROTATE=$TUNNEL_ROT_BAD неверно (нужно 0, число или А-Б в секундах: от 60 до 3300): использую 1200-3000"
   refresh_marker_status
   show_marks
   startup_checks
@@ -2106,6 +2218,7 @@ main() {
     install) run_install ;;
     uninstall) do_uninstall ;;
     update-xray) run_update_xray ;;
+    rotate-test) run_rotate_test ;;
     commands) run_service_commands ;;
   esac
 }
