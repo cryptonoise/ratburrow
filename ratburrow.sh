@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.36"
+RB_VERSION="4.37"
 NAME="RatBurrow"
 
 set -u
@@ -879,7 +879,7 @@ print_reverse_tunnel_plan() {
   wrap_text "$w" "${p}${B}3.${R} " "${p}   " "BACKEND обращается к сайту со своего IP. Сайт видит BACKEND, а не вас и не RELAY."
   wrap_text "$w" "${p}${B}4.${R} " "${p}   " "Ответ возвращается тем же путём: BACKEND → туннель → RELAY → клиент."
   printf '\n%s%sКто что видит:%s\n' "$p" "$B" "$R"
-  wrap_text "$w" "${p}  Провайдер клиента:  " "${p}                      " "соединение с российским IP и вашим доменом, внутри TLS."
+  wrap_text "$w" "${p}  Провайдер клиента:  " "${p}                      " "соединение с RU IP и вашим доменом, внутри TLS."
   wrap_text "$w" "${p}  Сеть между серверами:  " "${p}                         " "одно долгое TLS-соединение BACKEND → RELAY:443."
   wrap_text "$w" "${p}  RELAY:  " "${p}          " "адреса назначения пользователей, но не содержимое HTTPS."
   wrap_text "$w" "${p}  BACKEND:  " "${p}            " "адреса назначения и DNS-запросы; сайт видит IP BACKEND."

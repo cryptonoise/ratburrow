@@ -19,7 +19,7 @@ if [ ! -t 0 ] && [ -z "${RB_SELF:-}" ]; then
 fi
 [ -n "${RB_SELF:-}" ] && rm -f "$RB_SELF"
 
-RB_VERSION="3.3"
+RB_VERSION="3.4"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -1636,7 +1636,7 @@ for node, v in d.items():
     g[1] += 1
     if ok: g[0] += 1; okn.append(node.split(".")[0])
     else: badn.append(node.split(".")[0])
-print("из России: порт открыт на %d из %d узлов; из других стран: на %d из %d узлов" % (ru[0], ru[1], wd[0], wd[1]))
+print("из RU: порт открыт на %d из %d узлов; из других стран: на %d из %d узлов" % (ru[0], ru[1], wd[0], wd[1]))
 if badn: print("не подключились узлы: " + ", ".join(sorted(badn)))
 print("#KV ext_ru_ok=%d\n#KV ext_ru_n=%d\n#KV ext_w_ok=%d\n#KV ext_w_n=%d" % (ru[0], ru[1], wd[0], wd[1]))'
 }
@@ -2720,9 +2720,9 @@ analyze() {
     er=$(kvn "$TMPD/ext.out" ext_ru_ok); en=$(kvn "$TMPD/ext.out" ext_ru_n); wo=$(kvn "$TMPD/ext.out" ext_w_ok); wn=$(kvn "$TMPD/ext.out" ext_w_n)
     if [ "${wn:-0}" -gt 0 ] || [ "${en:-0}" -gt 0 ]; then
       if [ "${wo:-0}" -ge $(( (${wn:-0} + 1) / 2 )) ] && [ "${wn:-0}" -gt 0 ] && [ "${en:-0}" -gt 0 ] && [ "${er:-0}" -lt $(( (${en:-0} + 1) / 2 )) ]; then
-        fnd 2 direct "Порт ${BACKEND_PORT} BACKEND открыт с внешних точек в других странах (${wo} из ${wn}), но из России недоступен (${er} из ${en}): это блокировка со стороны российских операторов, а не firewall BACKEND."
+        fnd 2 direct "Порт ${BACKEND_PORT} BACKEND открыт с внешних точек в других странах (${wo} из ${wn}), но из RU недоступен (${er} из ${en}): это блокировка со стороны операторов RU, а не firewall BACKEND."
       elif [ "${wn:-0}" -gt 0 ] && [ "${wo:-0}" -ge $(( (${wn:-0} + 1) / 2 )) ]; then
-        fnd 1 direct "С внешних точек порт ${BACKEND_PORT} BACKEND открыт (за рубежом ${wo} из ${wn}$([ "${en:-0}" -gt 0 ] && echo ", из России ${er} из ${en}")), а с вашего клиента нет: блокировка именно на вашем провайдере или для вашего адреса."
+        fnd 1 direct "С внешних точек порт ${BACKEND_PORT} BACKEND открыт (за рубежом ${wo} из ${wn}$([ "${en:-0}" -gt 0 ] && echo ", из RU ${er} из ${en}")), а с вашего клиента нет: блокировка именно на вашем провайдере или для вашего адреса."
       elif [ "${wn:-0}" -gt 0 ]; then
         fnd 0 direct "Порт ${BACKEND_PORT} BACKEND закрыт и с внешних точек (${wo} из ${wn} за рубежом): он открыт только для relay (firewall BACKEND или фильтр хостера), к блокировке провайдером клиента это не относится."
       fi
@@ -3002,7 +3002,7 @@ if [ -n "${TUN_CONNS:-}" ]; then if [ "$TUN_CONNS" -gt 8 ]; then k=warn; tt=МН
 sb2=$(cat "$TMPD"/par.* "$TMPD"/out.[0-9]* 2>/dev/null | grep -ciE 'banner exchange|Connection timed out|Connection reset by|kex_exchange_identification|Connection refused')
 if [ "${sb2:-0}" -eq 0 ]; then mrow "SSH к серверам во время теста" "без срывов" ok ОК; else mrow "SSH к серверам во время теста" "срывов: ${sb2}" warn НЕСТАБИЛЕН; fi
 if [ -s "$TMPD/ext.out" ] && [ -z "$(kvget "$TMPD/ext.out" ext_skipped)" ]; then
-  mrow "Порт BACKEND с внешних точек (Россия / мир)" "$(kvn "$TMPD/ext.out" ext_ru_ok) из $(kvn "$TMPD/ext.out" ext_ru_n) / $(kvn "$TMPD/ext.out" ext_w_ok) из $(kvn "$TMPD/ext.out" ext_w_n)" info "ИНФО"
+  mrow "Порт BACKEND с внешних точек (RU / мир)" "$(kvn "$TMPD/ext.out" ext_ru_ok) из $(kvn "$TMPD/ext.out" ext_ru_n) / $(kvn "$TMPD/ext.out" ext_w_ok) из $(kvn "$TMPD/ext.out" ext_w_n)" info "ИНФО"
 fi
 if grep -q 'версии различаются' "$TMPD/par.surv_relay" 2>/dev/null; then mrow "Версии Xray RELAY / BACKEND" "различаются" warn ВНИМАНИЕ; fi
 mflush
