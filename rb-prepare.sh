@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: подготовка сервера (run_prepare и помощники sshd).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.44"
+RB_PART_VERSION="4.45"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # Убираем противоречащие настройки в drop-in конфигах sshd: Include стоит в начале sshd_config,
@@ -209,10 +209,12 @@ run_prepare() {
 
   # [2] обновление системы: каждая стадия — отдельный шаг со своим прогрессом
   section "Обновление системы"
+  temp_swap_on
   sub; step_run "$SUBL Обновление списков пакетов" apt_run 0 update -qq || die "apt update не удался"
   apt_upgrade_phase upgrade "Обновление пакетов (upgrade)" 0
   apt_upgrade_phase dist-upgrade "Обновление дистрибутива (dist-upgrade)" 1800
   sub; step_run "$SUBL Удаление ненужных пакетов" apt_run 0 autoremove -y || warn "autoremove не выполнен"
+  temp_swap_off
 
   # [3] утилиты и fail2ban
   section "Установка утилит"
@@ -289,6 +291,8 @@ F2BEOF
     sed -i 's/^#\?PubkeyAuthentication.*/PubkeyAuthentication yes/' "$cfg"
     sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' "$cfg"
     sed -i 's/^#\?UseDNS.*/UseDNS no/' "$cfg"
+    sed -i '/^#\?ClientAliveInterval/d; /^#\?ClientAliveCountMax/d' "$cfg"
+    sed -i '1i ClientAliveInterval 30\nClientAliveCountMax 20' "$cfg"   # keepalive со стороны сервера: простаивающие сессии не рвутся на NAT/файрволах
 
     mkdir -p "$PR/root/.ssh" && chmod 700 "$PR/root/.ssh"
     grep -qF "$key" "$PR/root/.ssh/authorized_keys" 2>/dev/null || echo "$key" >> "$PR/root/.ssh/authorized_keys"

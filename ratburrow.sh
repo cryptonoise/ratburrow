@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.44"
+RB_VERSION="4.45"
 NAME="RatBurrow"
 
 set -u
@@ -569,6 +569,24 @@ ensure_cmds() {
 }
 site_deps() { ensure_cmds python3 curl openssl nginx gzip sort:coreutils sed:sed grep:grep systemctl:systemd; }
 
+# Временный swap на слабых серверах (RAM < 1,5 ГБ и нет swap): сборка initramfs при установке ядра иначе может закончиться OOM и обрывом SSH.
+TEMP_SWAP=/var/swap.rbtmp
+temp_swap_on() {
+  local mem_kb free_mb
+  [ -e "$TEMP_SWAP" ] && return 0
+  [ -z "$(swapon --noheadings --show 2>/dev/null)" ] || return 0
+  mem_kb=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null)
+  { [ "${mem_kb:-0}" -gt 0 ] && [ "$mem_kb" -lt 1572864 ]; } 2>/dev/null || return 0
+  free_mb=$(df -Pm / 2>/dev/null | awk 'NR==2 { print $4 }')
+  [ "${free_mb:-0}" -ge 3072 ] 2>/dev/null || return 0
+  if ! { fallocate -l 1G "$TEMP_SWAP" 2>/dev/null && chmod 600 "$TEMP_SWAP" && mkswap "$TEMP_SWAP" >/dev/null 2>&1 && swapon "$TEMP_SWAP" 2>/dev/null; }; then
+    rm -f "$TEMP_SWAP"
+    { dd if=/dev/zero of="$TEMP_SWAP" bs=1M count=1024 status=none 2>/dev/null && chmod 600 "$TEMP_SWAP" && mkswap "$TEMP_SWAP" >/dev/null 2>&1 && swapon "$TEMP_SWAP" 2>/dev/null; } || { rm -f "$TEMP_SWAP"; return 0; }
+  fi
+  info "ОЗУ $((mem_kb / 1024)) МБ и нет swap: на время обновления подключён временный swap 1 ГБ (удалится после обновления)"
+}
+temp_swap_off() { [ -e "$TEMP_SWAP" ] || return 0; swapoff "$TEMP_SWAP" >/dev/null 2>&1 || true; rm -f "$TEMP_SWAP"; }
+
 detect_relay_ip() {
   local ip=""
   for u in https://api.ipify.org https://ifconfig.me https://icanhazip.com; do
@@ -835,6 +853,7 @@ cleanup() {
     [ -n "${SSH_OPTS+x}" ] && ssh "${SSH_OPTS[@]}" -O exit "root@${BACKEND_IP:-x}" >/dev/null 2>&1 || true
     rm -rf "$TMPD"
   }
+  temp_swap_off
   printf '%s' "$R"
 }
 
@@ -904,7 +923,7 @@ print_reverse_tunnel_plan() {
 # Список служебных команд: print_service_commands relay | backend | both
 print_service_commands() {
   local want=${1:-both}
-  echo "  ${B}Служебные команды${R}"
+  [ "${PSC_TITLE:-1}" = 0 ] || echo "  ${B}Служебные команды${R}"
   if [ "$want" != backend ]; then
     echo "   RELAY$([ "$want" = both ] && echo " (этот сервер)"):"
     echo "     chain-status                 состояние цепочки: nginx, 3x-ui, подключён ли мост, сертификат, проба сайта"
@@ -1672,33 +1691,43 @@ run_install() {
   } > "$REPORT_FILE"
   chmod 600 "$REPORT_FILE"
 
+  local tun_win
+  tun_win="ssh-keygen -R \"$rk\" 2>\$null; ssh -o StrictHostKeyChecking=accept-new -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -N -L $tun_port:127.0.0.1:$PANEL_PORT -p $rp -i \"ПУТЬ_К_КЛЮЧУ\" root@$RELAY_IP"
   echo
-  rule
+  thin
   if [ $CHECK_FAIL -eq 1 ]; then printf '  %sУСТАНОВКА ЗАВЕРШЕНА С ОШИБКОЙ: цепочка не пропускает трафик%s\n' "$YLW" "$R"; else printf '  %sУСТАНОВКА ЗАВЕРШЕНА%s\n' "$GRN" "$R"; fi
-  rule
-  printf '  %sСАЙТ HONEYPOT%s\n' "$B" "$R"
-  printf '  URL:       %shttps://%s/%s\n' "$GRN" "$DOMAIN" "$R"
-  printf '  Каталог:   %s/var/www/honeypot/%s%s (RELAY)\n' "$DIM" "$DOMAIN" "$R"
-  if [ "$site_code" = "200" ]; then ok "Проверка сайта: HTTP 200"; else warn "Проверка сайта вернула HTTP ${site_code:-000}; проверьте DNS, nginx и лог"; fi
+  thin
+  printf '  %sПОДКЛЮЧЕНИЕ%s\n' "$B" "$R"
+  printf '  Подписка:  %shttps://%s%s%s%s\n' "$GRN" "$DOMAIN" "${SUB_PATHS:-/}" "$CHAIN_SUB_ID" "$R"
+  [ -n "$link" ] && printf '  Ссылка:    %s%s%s\n' "$GRN" "$link" "$R"
   echo
-  printf '  %sПАНЕЛЬ 3X-UI%s\n' "$B" "$R"
-  printf '  SSH подключение: %s%s%s\n' "$GRN" "$tun_cmd" "$R"
-  printf '  %s(замените ПУТЬ_К_КЛЮЧУ на путь к приватному ключу; окно с туннелем оставьте открытым)%s\n' "$DIM" "$R"
+  printf '  %sSSH ПОДКЛЮЧЕНИЕ К ПАНЕЛИ 3X-UI%s\n' "$B" "$R"
+  printf '  %sОткройте консоль на вашем ПК и замените ПУТЬ_К_КЛЮЧУ на путь к приватному ключу. Окно с туннелем оставьте открытым.%s\n' "$DIM" "$R"
+  echo
+  printf '  %sMacOS:%s\n' "$B" "$R"
+  printf '  %s%s%s\n' "$GRN" "$tun_cmd" "$R"
+  echo
+  printf '  %sWindows PowerShell:%s\n' "$B" "$R"
+  printf '  %s%s%s\n' "$GRN" "$tun_win" "$R"
+  echo
   printf '  URL:       %s%s%s\n' "$GRN" "$tun_url" "$R"
   printf '  Username:  %s%s%s\n' "$GRN" "$xu" "$R"
   printf '  Password:  %s%s%s\n' "$GRN" "$xp" "$R"
   echo
-  printf '  %sКЛИЕНТ (Incy)%s\n' "$B" "$R"
-  printf '  Подписка:  %shttps://%s%s%s%s\n' "$GRN" "$DOMAIN" "${SUB_PATHS:-/}" "$CHAIN_SUB_ID" "$R"
-  [ -n "$link" ] && printf '  Ссылка:    %s%s%s\n' "$GRN" "$link" "$R"
+  printf '  %sСАЙТ HONEYPOT%s\n' "$B" "$R"
+  printf '  URL:       %shttps://%s/%s\n' "$GRN" "$DOMAIN" "$R"
+  printf '  Каталог:   %s/var/www/honeypot/%s%s (RELAY)\n' "$DIM" "$DOMAIN" "$R"
+  [ "$site_code" = "200" ] || warn "Проверка сайта вернула HTTP ${site_code:-000}; проверьте DNS, nginx и лог"
+  [ "$(tunnel_conns)" -ge 1 ] || warn "мост BACKEND → RELAY не подключён"
   echo
-  printf '  %sТУННЕЛЬ%s\n' "$B" "$R"
-  if [ "$(tunnel_conns)" -ge 1 ]; then ok "BACKEND → RELAY: мост подключён"; else warn "мост не подключён"; fi
-  rule
-  echo "  ${DIM}Отчёт: $REPORT_FILE (права 600)${R}"
-  echo "  ${DIM}Лог:   $LOG${R}"
+  printf '  %sЛОГИ%s\n' "$B" "$R"
+  thin
+  echo "  Отчёт: $REPORT_FILE (права 600)"
+  echo "  Лог:   $LOG"
   echo
-  print_service_commands both
+  printf '  %sСЛУЖЕБНЫЕ КОМАНДЫ%s\n' "$B" "$R"
+  thin
+  PSC_TITLE=0 print_service_commands both
   echo
   echo "  ${B}Дальше:${R}"
   echo "   • В Incy добавьте подписку по ссылке выше; новых пользователей создавайте в панели в инбаунде VPN"
@@ -2220,15 +2249,54 @@ update_summary() {
   [ "$UPD_RC" -eq 0 ]
 }
 
+# Работа внутри tmux: при обрыве SSH скрипт продолжает выполняться; после переподключения та же команда возвращает на тот же экран.
+# Отключение: RB_NO_TMUX=1. Не применяется внутри tmux/screen и без терминала.
+rb_tmux_wrap() {
+  local self cmd a rtty
+  [ "${RB_NO_TMUX:-0}" = 1 ] && return 0
+  [ -n "${TMUX:-}" ] && return 0
+  [ -n "${STY:-}" ] && return 0
+  [ -t 1 ] || return 0
+  ( : </dev/tty ) 2>/dev/null || return 0
+  rtty=$(readlink /proc/$$/fd/1 2>/dev/null)   # tmux не принимает «/dev/tty», ему нужен настоящий путь терминала (/dev/pts/N)
+  case "$rtty" in /dev/*) [ -c "$rtty" ] || return 0 ;; *) return 0 ;; esac
+  if command -v tmux >/dev/null 2>&1 && tmux has-session -t ratburrow 2>/dev/null; then
+    echo "  Подключаюсь к выполняющемуся сеансу (отсоединиться, не останавливая: Ctrl+B, затем D)"
+    sleep 1
+    exec tmux attach -t ratburrow <"$rtty"
+  fi
+  if ! command -v tmux >/dev/null 2>&1; then
+    echo "  Подготовка сеанса (tmux)…"
+    ensure_cmds tmux || true
+    command -v tmux >/dev/null 2>&1 || { warn "tmux не установлен: при обрыве SSH скрипт продолжит работу, но вернуться на этот экран будет нельзя (журнал: $LOG)"; return 0; }
+  fi
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    self=$(readlink -f "${BASH_SOURCE[0]}")
+  else   # запуск через «curl | bash»: сохраняем ту же версию скрипта в файл
+    self=/var/tmp/ratburrow-run.sh
+    { curl -4 -fsSL --connect-timeout 10 --max-time 60 "$RB_PARTS_URL/ratburrow.sh" -o "$self" 2>/dev/null && [ -s "$self" ] && bash -n "$self" 2>/dev/null; } || { warn "не удалось сохранить скрипт для сеанса tmux: при обрыве SSH скрипт продолжит работу, но вернуться на экран будет нельзя"; return 0; }
+  fi
+  cmd="RB_TMUX=1 bash $(printf '%q' "$self")"
+  for a in "$@"; do cmd="$cmd $(printf '%q' "$a")"; done
+  cmd="$cmd; echo; read -r -p '  Нажмите Enter, чтобы закрыть сеанс… ' _"
+  printf 'set -g status off\nset -g history-limit 50000\n' > /tmp/.rb-tmux.conf
+  tmux -f /tmp/.rb-tmux.conf new-session -d -s ratburrow "$cmd" 2>/dev/null || return 0
+  tmux set-option -t ratburrow status off >/dev/null 2>&1 || true
+  exec tmux attach -t ratburrow <"$rtty"
+}
+
 main() {
   [ "$(id -u)" -eq 0 ] || { echo "Запустите от root: sudo bash $0"; exit 1; }
   mkdir -p "$(dirname "$LOG")"
+  rb_tmux_wrap "$@"
+  [ -n "${RB_TMUX:-}" ] || trap '' HUP   # без tmux: обрыв SSH не должен останавливать apt и установку
   ( umask 077; : > "$LOG" ); chmod 600 "$LOG"
   TMPD=$(mktemp -d /tmp/chain-setup.XXXXXX)
   trap cleanup EXIT
   trap 'echo; warn "прервано"; exit 130' INT TERM
 
   banner
+  [ -z "${RB_TMUX:-}" ] || info "Сеанс tmux: при обрыве связи работа продолжается; после переподключения запустите ту же команду, и вы вернётесь на этот экран. Отсоединиться, не останавливая: Ctrl+B, затем D. Прокрутка: Ctrl+B, затем ["
 
   preflight
   load_parts
