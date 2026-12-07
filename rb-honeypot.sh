@@ -2,7 +2,7 @@
 set -e
 
 # ============================================================
-#  Honeypot generator v.0.6
+#  Honeypot generator v.0.7
 #  Генерация случайного сайта-визитки + nginx + Let's Encrypt
 #
 #  Использование:
@@ -11,12 +11,13 @@ set -e
 #  Переменные окружения (необязательно):
 #    HONEYPOT_SEED=12345     повторить ранее сгенерированный сайт
 #    HONEYPOT_DRYRUN=1       только сгенерировать файлы сайта
-#                            (без apt / nginx / certbot, root не нужен)
+#                            (без nginx / certbot; python3 для надстройки при необходимости
+#                            ставится тихо, если запущено от root)
 #    HONEYPOT_WEBROOT=/path  каталог сайта (по умолчанию /var/www/honeypot)
 #    HONEYPOT_NO_EXTRAS=1    без надстройки (блог, обложки, форма, переименование классов)
 # ============================================================
 
-HP_VERSION="0.6"
+HP_VERSION="0.7"
 WEBROOT=""
 NGINX_AVAILABLE="/etc/nginx/sites-available"
 NGINX_ENABLED="/etc/nginx/sites-enabled"
@@ -37,7 +38,7 @@ DOMAIN="${1:-}"
 if [ -z "$DOMAIN" ]; then
     [[ -t 1 ]] && clear
     paint "$C_CYAN$C_BOLD" "╭────────────────────────────────────────────────────────────╮"
-    paint "$C_CYAN$C_BOLD" "│                 HONEYPOT GENERATOR v0.6                    │"
+    paint "$C_CYAN$C_BOLD" "│                 HONEYPOT GENERATOR v0.7                    │"
     paint "$C_CYAN$C_BOLD" "╰────────────────────────────────────────────────────────────╯"
     echo "  Генерация сайта • безопасная настройка nginx • HTTPS"
     echo
@@ -1629,6 +1630,11 @@ printf '%s\n' "$SEED" > "$SITE_DIR/seed"
 _ind="${T_INDUSTRY//\\/}"; _ind="${_ind//\"/}"
 printf '{"seed":"%s","tkey":"%s","iso":"%s","country":"%s","date_style":"%s","industry":"%s","hp_version":"%s"}\n' \
     "$SEED" "$T_KEY" "$ISO" "$COUNTRY" "$DATE_STYLE" "$_ind" "$HP_VERSION" > "$SITE_DIR/meta.json"
+# python3 нужен надстройке: если его нет и есть права root, ставим тихо (вывод не показывается)
+if [ "${HONEYPOT_NO_EXTRAS:-0}" != "1" ] && ! command -v python3 >/dev/null 2>&1 && [ "$(id -u)" = "0" ] && command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    { apt-get -o DPkg::Lock::Timeout=300 install -y -q python3 || { apt-get -o DPkg::Lock::Timeout=300 update -q && apt-get -o DPkg::Lock::Timeout=300 install -y -q python3; }; } >/dev/null 2>&1 || true
+fi
 if [ "${HONEYPOT_NO_EXTRAS:-0}" != "1" ] && command -v python3 >/dev/null 2>&1; then
     cat > "$SITE_DIR/site.py" <<'RB_SITE_PY_EOF'
 #!/usr/bin/env python3
