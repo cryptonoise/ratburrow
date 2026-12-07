@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.41"
+RB_VERSION="4.42"
 NAME="RatBurrow"
 
 set -u
@@ -60,8 +60,9 @@ SPIN=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 rule()  { printf '%s' "$CYN"; printf '═%.0s' $(seq 1 60); printf '%s\n' "$R"; }
 thin()  { printf '%s' "$DIM"; printf '─%.0s' $(seq 1 60); printf '%s\n' "$R"; }
 ok()    { printf '  %s✔%s %s\n' "$GRN" "$R" "$*"; }
-warn()  { printf '  %s▲%s %s\n' "$YLW" "$R" "$*"; }
-fail()  { printf '  %s✖%s %s\n' "$RED" "$R" "$*"; }
+WARN_LIST=(); FAIL_LIST=()   # сообщения копятся для итога обновления
+warn()  { WARN_LIST+=("$*"); printf '  %s▲%s %s\n' "$YLW" "$R" "$*"; }
+fail()  { FAIL_LIST+=("$*"); printf '  %s✖%s %s\n' "$RED" "$R" "$*"; }
 info()  { printf '  %s•%s %s\n' "$BLU" "$R" "$*"; }
 kv()    { printf '  %s%-14s%s %s\n' "$DIM" "$1" "$R" "$2"; }
 
@@ -1840,7 +1841,8 @@ startup_checks() {
   if components_old; then
     echo
     warn "Эта установка сделана более ранней версией скрипта: в метке нет версий Xray, оповещения о расхождении версий не работают"
-    run_component_update
+    UPD_W0=${#WARN_LIST[@]}; UPD_F0=${#FAIL_LIST[@]}
+    run_component_update; UPD_RC=$?; UPD_DONE=1
   fi
   xray_notice
 }
@@ -2195,6 +2197,22 @@ load_parts() {
   ok "части скрипта загружены: $RB_PARTS (версия $RB_VERSION)"
 }
 
+# Итог обновления компонентов: сообщение об успехе или список замечаний; после него скрипт завершается (меню не показывается)
+update_summary() {
+  local i n=0 issues=()
+  for ((i = UPD_W0; i < ${#WARN_LIST[@]}; i++)); do issues+=("${WARN_LIST[$i]}"); done
+  for ((i = UPD_F0; i < ${#FAIL_LIST[@]}; i++)); do issues+=("${FAIL_LIST[$i]}"); done
+  echo; thin
+  if [ "$UPD_RC" -eq 0 ] && [ ${#issues[@]} -eq 0 ]; then
+    ok "Обновление до v$RB_VERSION прошло успешно"
+    return 0
+  fi
+  if [ "$UPD_RC" -ne 0 ]; then fail "Обновление до v$RB_VERSION не завершено"; else warn "Обновление до v$RB_VERSION завершено с замечаниями"; fi
+  for ((n = 0; n < ${#issues[@]}; n++)); do echo "    • ${issues[$n]}"; done
+  echo "  ${DIM}Полный лог: $LOG${R}"
+  [ "$UPD_RC" -eq 0 ]
+}
+
 main() {
   [ "$(id -u)" -eq 0 ] || { echo "Запустите от root: sudo bash $0"; exit 1; }
   mkdir -p "$(dirname "$LOG")"
@@ -2213,6 +2231,7 @@ main() {
   refresh_marker_status
   show_marks
   startup_checks
+  if [ "${UPD_DONE:-0}" = 1 ]; then update_summary; exit $?; fi
   menu
   case "$MODE" in
     prepare) run_prepare ;;
