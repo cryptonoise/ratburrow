@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.42"
+RB_VERSION="4.43"
 NAME="RatBurrow"
 
 set -u
@@ -1773,12 +1773,7 @@ _run_component_update() {
   step_run "RELAY: снятие лимитов версии 4.16 (перезапуск x-ui, если они ещё действуют), очистка дискового свопа" lscript "$TMPD/mem-tune.sh" activate || warn "лимиты памяти не активированы (см. лог)"
   section "Метка установки"
   step_run "Версии Xray и версия компонентов записаны в метку на RELAY и BACKEND" component_markers || warn "метка обновлена не полностью"
-  echo
-  rule
-  ok "компоненты обновлены до v$RB_VERSION"
-  /usr/local/bin/chain-health --show 2>/dev/null || true
-  rule
-  echo
+  show_health_block
 }
 
 components_old() {  # метка есть, а версии компонентов нет или она старше текущей
@@ -2195,6 +2190,34 @@ load_parts() {
     . "$TMPD/$n" || die "ошибка при подключении $n"
   done
   ok "части скрипта загружены: $RB_PARTS (версия $RB_VERSION)"
+}
+
+# Состояние цепочки после обновления: ключевые строки выровнены, сбои по одной строке (дата, роль, вид, суть) без подробностей
+show_health_block() {
+  local out w line k v ts role kind what rest mark txt
+  out=$(/usr/local/bin/chain-health --show 2>/dev/null) || return 0
+  [ -n "$out" ] || return 0
+  w=$(tput cols 2>/dev/null || echo 100); [ "$w" -ge 40 ] 2>/dev/null || w=100
+  echo; rule
+  echo "  ${B}Состояние цепочки${R}"
+  while IFS= read -r line; do
+    case "$line" in
+      "сторож:"*|"нагрузка:"*)
+        k=${line%%:*}; v=${line#*:}; v=${v#"${v%%[![:space:]]*}"}; v=${v//; / · }
+        case "$k" in "сторож") k="сторож   " ;; "нагрузка") k="нагрузка " ;; esac   # выравнивание вручную: printf считает байты, а не буквы
+        printf '  %s%s%s %s\n' "$DIM" "$k" "$R" "$v" ;;
+      "сбои"*) printf '  %s%s%s\n' "$DIM" "$line" "$R" ;;
+      "  "[0-9]*"|"*)
+        IFS='|' read -r ts role kind what rest <<<"$line"
+        ts=$(echo "$ts" | xargs); ts=${ts:0:16}
+        role=$(echo "$role" | xargs); kind=$(echo "$kind" | xargs); what=$(echo "$what" | xargs)
+        mark="•"; case "$what" in ВОССТАНОВЛЕНО*) mark="${GRN}✔${R}" ;; *) mark="${YLW}▲${R}" ;; esac
+        txt="$ts  $role · $kind — $what"
+        [ ${#txt} -le $((w - 6)) ] || txt="${txt:0:$((w - 7))}…"
+        printf '  %s %s\n' "$mark" "$txt" ;;
+      *) [ -z "$line" ] || printf '  %s\n' "$line" ;;
+    esac
+  done <<<"$out"
 }
 
 # Итог обновления компонентов: сообщение об успехе или список замечаний; после него скрипт завершается (меню не показывается)
