@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.40"
+RB_VERSION="4.41"
 NAME="RatBurrow"
 
 set -u

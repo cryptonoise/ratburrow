@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.40"
+RB_PART_VERSION="4.41"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -26,6 +26,7 @@ INC = "    include %s;\n" % SNIP
 
 SNIPPET = """# Управляется скриптом установки: файл перезаписывается при обновлении.
 location ~* \\.(?:css|js|png|jpe?g|webp|gif|svg|ico|woff2?|webmanifest)$ {
+    if ($uri ~ "/\\.") { return 404; }
     expires 30d;
     gzip on; gzip_vary on; gzip_min_length 512;
     gzip_types text/css application/javascript image/svg+xml application/manifest+json;
@@ -34,6 +35,7 @@ location ~* \\.(?:css|js|png|jpe?g|webp|gif|svg|ico|woff2?|webmanifest)$ {
     try_files $uri =404;
 }
 location ~* \\.(?:html?|xml|txt)$ {
+    if ($uri ~ "/\\.") { return 404; }
     gzip on; gzip_vary on; gzip_min_length 512;
     gzip_types text/plain application/xml application/rss+xml;
     access_log LOG;
@@ -41,6 +43,7 @@ location ~* \\.(?:html?|xml|txt)$ {
     try_files $uri =404;
 }
 location ~ /$ {
+    if ($uri ~ "/\\.") { return 404; }
     gzip on; gzip_vary on; gzip_min_length 512;
     access_log LOG;
     limit_req zone=chain_site burst=30 nodelay;

@@ -2,7 +2,7 @@
 set -e
 
 # ============================================================
-#  Honeypot generator v.0.7
+#  Honeypot generator v.0.8
 #  Генерация случайного сайта-визитки + nginx + Let's Encrypt
 #
 #  Использование:
@@ -17,7 +17,7 @@ set -e
 #    HONEYPOT_NO_EXTRAS=1    без надстройки (блог, обложки, форма, переименование классов)
 # ============================================================
 
-HP_VERSION="0.7"
+HP_VERSION="0.8"
 WEBROOT=""
 NGINX_AVAILABLE="/etc/nginx/sites-available"
 NGINX_ENABLED="/etc/nginx/sites-enabled"
@@ -38,7 +38,7 @@ DOMAIN="${1:-}"
 if [ -z "$DOMAIN" ]; then
     [[ -t 1 ]] && clear
     paint "$C_CYAN$C_BOLD" "╭────────────────────────────────────────────────────────────╮"
-    paint "$C_CYAN$C_BOLD" "│                 HONEYPOT GENERATOR v0.7                    │"
+    paint "$C_CYAN$C_BOLD" "│                 HONEYPOT GENERATOR v0.8                    │"
     paint "$C_CYAN$C_BOLD" "╰────────────────────────────────────────────────────────────╯"
     echo "  Генерация сайта • безопасная настройка nginx • HTTPS"
     echo
@@ -2157,7 +2157,7 @@ def build(root):
     def dress(t):
         t = t.replace('<a class="btn btn-sm"', '<a href="/%s/">%s</a>\n<a class="btn btn-sm"' % (p["sec"], p["sec_label"]), 1)
         t = t.replace('<span><a href="/privacy.html">Privacy policy</a></span>', "<span>%s</span>" % " &middot; ".join(foot_links + ['<a href="/privacy.html">Privacy policy</a>']), 1)
-        if p["iso"] in ("GB", "IE"):
+        if p["iso"] in ("GB", "IE", "NL", "AU", "NZ", "SG"):
             t = re.sub(r"(<footer.*?<span>)(.*?)(</span>)", lambda m: m.group(1) + m.group(2) + " Registered office: %s, %s." % (p["street"], p["city"]) + m.group(3), t, count=1, flags=re.S)
         return t.replace("</head>", "\n".join(extras) + "\n</head>", 1)
 
