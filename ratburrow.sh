@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.43"
+RB_VERSION="4.44"
 NAME="RatBurrow"
 
 set -u
@@ -2192,32 +2192,16 @@ load_parts() {
   ok "части скрипта загружены: $RB_PARTS (версия $RB_VERSION)"
 }
 
-# Состояние цепочки после обновления: ключевые строки выровнены, сбои по одной строке (дата, роль, вид, суть) без подробностей
+# Состояние цепочки после обновления: одна строка («работает»); если сквозная проверка не пройдена, строка идёт замечанием в итог
 show_health_block() {
-  local out w line k v ts role kind what rest mark txt
+  local out
   out=$(/usr/local/bin/chain-health --show 2>/dev/null) || return 0
   [ -n "$out" ] || return 0
-  w=$(tput cols 2>/dev/null || echo 100); [ "$w" -ge 40 ] 2>/dev/null || w=100
-  echo; rule
-  echo "  ${B}Состояние цепочки${R}"
-  while IFS= read -r line; do
-    case "$line" in
-      "сторож:"*|"нагрузка:"*)
-        k=${line%%:*}; v=${line#*:}; v=${v#"${v%%[![:space:]]*}"}; v=${v//; / · }
-        case "$k" in "сторож") k="сторож   " ;; "нагрузка") k="нагрузка " ;; esac   # выравнивание вручную: printf считает байты, а не буквы
-        printf '  %s%s%s %s\n' "$DIM" "$k" "$R" "$v" ;;
-      "сбои"*) printf '  %s%s%s\n' "$DIM" "$line" "$R" ;;
-      "  "[0-9]*"|"*)
-        IFS='|' read -r ts role kind what rest <<<"$line"
-        ts=$(echo "$ts" | xargs); ts=${ts:0:16}
-        role=$(echo "$role" | xargs); kind=$(echo "$kind" | xargs); what=$(echo "$what" | xargs)
-        mark="•"; case "$what" in ВОССТАНОВЛЕНО*) mark="${GRN}✔${R}" ;; *) mark="${YLW}▲${R}" ;; esac
-        txt="$ts  $role · $kind — $what"
-        [ ${#txt} -le $((w - 6)) ] || txt="${txt:0:$((w - 7))}…"
-        printf '  %s %s\n' "$mark" "$txt" ;;
-      *) [ -z "$line" ] || printf '  %s\n' "$line" ;;
-    esac
-  done <<<"$out"
+  echo
+  case "$out" in
+    *"сквозная проверка: ok"*) printf '  %sСостояние цепочки:%s %sработает%s\n' "$DIM" "$R" "$GRN" "$R" ;;
+    *) warn "Состояние цепочки: сквозная проверка не пройдена (подробности: chain-health --show)" ;;
+  esac
 }
 
 # Итог обновления компонентов: сообщение об успехе или список замечаний; после него скрипт завершается (меню не показывается)
