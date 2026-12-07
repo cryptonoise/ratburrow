@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.39"
+RB_VERSION="4.40"
 NAME="RatBurrow"
 
 set -u
@@ -552,6 +552,21 @@ ensure_tools() {
   apt-get -o DPkg::Lock::Timeout=300 update -y >>"$LOG" 2>&1 &&
     apt-get -o DPkg::Lock::Timeout=300 install -y "${miss[@]}" >>"$LOG" 2>&1
 }
+
+# Тихая проверка зависимостей: недостающие пакеты ставятся без вопросов, вывод только в журнал.
+# Аргументы: команда или команда:пакет (например, python3 gzip sort:coreutils)
+ensure_cmds() {
+  local a cmd pkg miss=()
+  for a in "$@"; do
+    cmd=${a%%:*}; pkg=${a#*:}
+    command -v "$cmd" >/dev/null 2>&1 || miss+=("$pkg")
+  done
+  [ ${#miss[@]} -eq 0 ] && return 0
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+  { apt-get -o DPkg::Lock::Timeout=300 install -y -q "${miss[@]}" ||
+    { apt-get -o DPkg::Lock::Timeout=300 update -q && apt-get -o DPkg::Lock::Timeout=300 install -y -q "${miss[@]}"; }; } >>"$LOG" 2>&1
+}
+site_deps() { ensure_cmds python3 curl openssl nginx gzip sort:coreutils sed:sed grep:grep systemctl:systemd; }
 
 detect_relay_ip() {
   local ip=""
@@ -1282,6 +1297,7 @@ honeypot_generate() {
 # ───────────────────────── «живой» сайт: рабочие файлы, nginx, пересоздание при обновлении ─────────────────────────
 # chain-site-refresh (эндпоинты + публикация записей блога по расписанию) и таймеры: эндпоинты раз в 5 минут, обращения к своему сайту раз в несколько часов
 site_runtime_install() {
+  site_deps || return 1
   install -m 755 "$TMPD/site-refresh.py" /usr/local/bin/chain-site-refresh || return 1
   cat > /etc/systemd/system/chain-site-refresh.service <<'EOT'
 [Unit]
@@ -1326,7 +1342,7 @@ EOT
   systemctl daemon-reload
   systemctl enable --now chain-site-refresh.timer chain-site-warm.timer >/dev/null 2>&1 || true
 }
-site_nginx_apply() { python3 "$TMPD/site-nginx.py"; }
+site_nginx_apply() { site_deps || return 1; python3 "$TMPD/site-nginx.py"; }
 site_recover_seed() {  # сид прежнего сайта: файл сайта (с версии 0.6) или журнал установки
   local s="" root="/var/www/honeypot/$DOMAIN"
   [ -s "$root/.site/seed" ] && s=$(head -n1 "$root/.site/seed")
@@ -1336,6 +1352,7 @@ site_recover_seed() {  # сид прежнего сайта: файл сайта
 }
 # Пересоздание сайта новой версией генератора: сначала во временный каталог, затем замена; эндпоинты (.ep) переносятся, при сбое остаётся прежний сайт
 site_rebuild() {
+  site_deps || { echo "не удалось установить зависимости сайта (python3, curl, nginx)"; return 1; }
   local root="/var/www/honeypot/$DOMAIN" new="/var/www/honeypot/.rb-new-$DOMAIN" old="/var/www/honeypot/.rb-old-$DOMAIN" seed oldn newn
   [ -d "$root" ] || { echo "каталог сайта не найден: $root"; return 1; }
   rm -rf "$new" "$old"
@@ -1355,7 +1372,8 @@ site_rebuild() {
   rm -rf "$old"
   if [ -n "$seed" ] && [ "$oldn" = "$newn" ]; then echo "сайт пересоздан, название и контакты сохранены: $newn"; else echo "сайт создан заново: «$oldn» → «$newn» (сид прежнего сайта не найден или генератор изменился)"; fi
 }
-site_verify() {  # главная отдаётся с кодом 200 по HTTPS (через собственный nginx)
+site_verify() {
+  ensure_cmds curl || return 1  # главная отдаётся с кодом 200 по HTTPS (через собственный nginx)
   local c; c=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" 2>/dev/null)
   echo "главная: HTTP $c"; [ "$c" = 200 ]
 }
