@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.46"
+RB_VERSION="4.48"
 NAME="RatBurrow"
 
 set -u
@@ -97,6 +97,7 @@ banner() {
 # а не крутится в бесконечном цикле
 rd() {
   local rc
+  [ -z "${RB_TMUX:-}" ] || tmux copy-mode -q 2>/dev/null || true   # если пользователь прокрутил экран вверх, перед вопросом вернуть его вниз
   if ( : < /dev/tty ) 2>/dev/null; then read "$@" < /dev/tty; else read "$@"; fi
   rc=$?
   if [ $rc -ne 0 ]; then
@@ -2250,7 +2251,7 @@ update_summary() {
 }
 
 # Работа внутри tmux: при обрыве SSH скрипт продолжает выполняться; после переподключения та же команда возвращает на тот же экран.
-# Сеанс невидим: без строки состояния, без клавиш tmux; после завершения весь вывод печатается обычным текстом и остаётся в прокрутке терминала.
+# Сеанс невидим: без строки состояния, без клавиш tmux; колесо мыши листает вывод; после завершения весь вывод печатается обычным текстом и остаётся в прокрутке терминала.
 # Отключение: RB_NO_TMUX=1. Не применяется внутри tmux/screen и без терминала.
 rb_tmux_after() {  # после выхода из tmux: если работа завершена (а не отсоединились), печатаем весь вывод и выходим с кодом скрипта
   local rc=0
@@ -2263,6 +2264,18 @@ rb_tmux_after() {  # после выхода из tmux: если работа з
   [ -s /var/tmp/.rb-rc ] && rc=$(cat /var/tmp/.rb-rc 2>/dev/null)
   rm -f /var/tmp/.rb-screen /var/tmp/.rb-rc
   exit "${rc:-0}"
+}
+# Настройки tmux: сеанс невидим; колесо листает вывод, а любая клавиша ввода выходит из прокрутки и передаётся скрипту (ответы на вопросы не теряются)
+rb_tmux_conf() {
+  local k
+  printf '%s\n' 'set -g status off' 'set -g history-limit 100000' 'set -g mouse on' 'set -g escape-time 0' 'set -g mode-keys emacs' 'set -g prefix None' 'set -g prefix2 None' 'unbind-key -a -T root'
+  printf '%s\n' 'bind-key -n WheelUpPane if-shell -F -t = "#{||:#{pane_in_mode},#{mouse_any_flag}}" "send-keys -M -t =" "copy-mode -e -t ="'
+  for k in a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . - _ / : @ , = +; do
+    printf "bind-key -T copy-mode '%s' send-keys -X cancel \\; send-keys -l '%s'\n" "$k" "$k"
+  done
+  for k in Space Enter BSpace C-c C-d C-u; do
+    printf 'bind-key -T copy-mode %s send-keys -X cancel \\; send-keys %s\n' "$k" "$k"
+  done
 }
 rb_tmux_wrap() {
   local self cmd a rtty
@@ -2294,7 +2307,7 @@ rb_tmux_wrap() {
   for a in "$@"; do cmd="$cmd $(printf '%q' "$a")"; done
   cmd="$cmd; rc=\$?; echo \$rc > /var/tmp/.rb-rc; tmux capture-pane -J -e -p -S - > /var/tmp/.rb-screen 2>/dev/null; exit \$rc"
   rm -f /var/tmp/.rb-screen /var/tmp/.rb-rc
-  printf '%s\n' 'set -g status off' 'set -g history-limit 100000' 'set -g mouse off' 'set -g escape-time 0' 'set -g prefix None' 'set -g prefix2 None' 'unbind-key -a' > /tmp/.rb-tmux.conf
+  rb_tmux_conf > /tmp/.rb-tmux.conf
   tmux -f /tmp/.rb-tmux.conf new-session -d -s ratburrow "$cmd" 2>/dev/null || return 0
   tmux set-option -t ratburrow status off >/dev/null 2>&1 || true
   tmux attach -t ratburrow <"$rtty"
