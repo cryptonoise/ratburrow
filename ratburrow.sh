@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.48"
+RB_VERSION="4.49"
 NAME="RatBurrow"
 
 set -u
@@ -2252,7 +2252,10 @@ update_summary() {
 
 # Работа внутри tmux: при обрыве SSH скрипт продолжает выполняться; после переподключения та же команда возвращает на тот же экран.
 # Сеанс невидим: без строки состояния, без клавиш tmux; колесо мыши листает вывод; после завершения весь вывод печатается обычным текстом и остаётся в прокрутке терминала.
-# Отключение: RB_NO_TMUX=1. Не применяется внутри tmux/screen и без терминала.
+# Отключение: RB_NO_TMUX=1. Не применяется внутри tmux/screen, без терминала и при запуске «curl | sudo bash».
+rb_piped_sudo() {  # stdin занят пайпом, а родитель — сам sudo: в этом режиме подключение к tmux зависает с пустым экраном
+  [ ! -t 0 ] && [ "$(ps -o comm= -p "$PPID" 2>/dev/null | tr -d ' ')" = sudo ]
+}
 rb_tmux_after() {  # после выхода из tmux: если работа завершена (а не отсоединились), печатаем весь вывод и выходим с кодом скрипта
   local rc=0
   tmux has-session -t ratburrow 2>/dev/null && exit 0
@@ -2286,6 +2289,16 @@ rb_tmux_wrap() {
   ( : </dev/tty ) 2>/dev/null || return 0
   rtty=$(readlink /proc/$$/fd/1 2>/dev/null)   # tmux не принимает «/dev/tty», ему нужен настоящий путь терминала (/dev/pts/N)
   case "$rtty" in /dev/*) [ -c "$rtty" ] || return 0 ;; *) return 0 ;; esac
+  if rb_piped_sudo; then
+    # незавершённый сеанс есть: второй запуск параллельно не начинаем
+    if command -v tmux >/dev/null 2>&1 && tmux has-session -t ratburrow 2>/dev/null; then
+      warn "уже есть незавершённый сеанс RatBurrow"
+      info "вернуться к нему: sudo tmux attach -t ratburrow"
+      info "закрыть его (если он завис и установка в нём не идёт): sudo tmux kill-session -t ratburrow"
+      exit 1
+    fi
+    return 0
+  fi
   if [ -s /var/tmp/.rb-screen ] && ! { command -v tmux >/dev/null 2>&1 && tmux has-session -t ratburrow 2>/dev/null; }; then
     rb_tmux_after shown   # работа завершилась, пока вас не было на связи: показываем её вывод
   fi
@@ -2294,6 +2307,7 @@ rb_tmux_wrap() {
     rb_tmux_after
   fi
   if ! command -v tmux >/dev/null 2>&1; then
+    info "устанавливаю tmux (если apt занят, ожидание до 5 минут)"
     ensure_cmds tmux || true
     command -v tmux >/dev/null 2>&1 || { warn "tmux не установлен: при обрыве SSH скрипт продолжит работу, но вернуться на этот экран будет нельзя (журнал: $LOG)"; return 0; }
   fi
