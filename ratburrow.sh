@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.45"
+RB_VERSION="4.46"
 NAME="RatBurrow"
 
 set -u
@@ -2250,7 +2250,20 @@ update_summary() {
 }
 
 # Работа внутри tmux: при обрыве SSH скрипт продолжает выполняться; после переподключения та же команда возвращает на тот же экран.
+# Сеанс невидим: без строки состояния, без клавиш tmux; после завершения весь вывод печатается обычным текстом и остаётся в прокрутке терминала.
 # Отключение: RB_NO_TMUX=1. Не применяется внутри tmux/screen и без терминала.
+rb_tmux_after() {  # после выхода из tmux: если работа завершена (а не отсоединились), печатаем весь вывод и выходим с кодом скрипта
+  local rc=0
+  tmux has-session -t ratburrow 2>/dev/null && exit 0
+  [ "${1:-}" = shown ] || printf '\033[1A\033[2K'   # убрать «[exited]», которое tmux пишет при выходе
+  if [ -s /var/tmp/.rb-screen ]; then
+    awk '{ a[NR] = $0 } NF { n = NR } END { for (i = 1; i <= n; i++) print a[i] }' /var/tmp/.rb-screen
+    printf '\033[0m'
+  fi
+  [ -s /var/tmp/.rb-rc ] && rc=$(cat /var/tmp/.rb-rc 2>/dev/null)
+  rm -f /var/tmp/.rb-screen /var/tmp/.rb-rc
+  exit "${rc:-0}"
+}
 rb_tmux_wrap() {
   local self cmd a rtty
   [ "${RB_NO_TMUX:-0}" = 1 ] && return 0
@@ -2260,13 +2273,14 @@ rb_tmux_wrap() {
   ( : </dev/tty ) 2>/dev/null || return 0
   rtty=$(readlink /proc/$$/fd/1 2>/dev/null)   # tmux не принимает «/dev/tty», ему нужен настоящий путь терминала (/dev/pts/N)
   case "$rtty" in /dev/*) [ -c "$rtty" ] || return 0 ;; *) return 0 ;; esac
+  if [ -s /var/tmp/.rb-screen ] && ! { command -v tmux >/dev/null 2>&1 && tmux has-session -t ratburrow 2>/dev/null; }; then
+    rb_tmux_after shown   # работа завершилась, пока вас не было на связи: показываем её вывод
+  fi
   if command -v tmux >/dev/null 2>&1 && tmux has-session -t ratburrow 2>/dev/null; then
-    echo "  Подключаюсь к выполняющемуся сеансу (отсоединиться, не останавливая: Ctrl+B, затем D)"
-    sleep 1
-    exec tmux attach -t ratburrow <"$rtty"
+    tmux attach -t ratburrow <"$rtty"
+    rb_tmux_after
   fi
   if ! command -v tmux >/dev/null 2>&1; then
-    echo "  Подготовка сеанса (tmux)…"
     ensure_cmds tmux || true
     command -v tmux >/dev/null 2>&1 || { warn "tmux не установлен: при обрыве SSH скрипт продолжит работу, но вернуться на этот экран будет нельзя (журнал: $LOG)"; return 0; }
   fi
@@ -2278,11 +2292,13 @@ rb_tmux_wrap() {
   fi
   cmd="RB_TMUX=1 bash $(printf '%q' "$self")"
   for a in "$@"; do cmd="$cmd $(printf '%q' "$a")"; done
-  cmd="$cmd; echo; read -r -p '  Нажмите Enter, чтобы закрыть сеанс… ' _"
-  printf 'set -g status off\nset -g history-limit 50000\n' > /tmp/.rb-tmux.conf
+  cmd="$cmd; rc=\$?; echo \$rc > /var/tmp/.rb-rc; tmux capture-pane -J -e -p -S - > /var/tmp/.rb-screen 2>/dev/null; exit \$rc"
+  rm -f /var/tmp/.rb-screen /var/tmp/.rb-rc
+  printf '%s\n' 'set -g status off' 'set -g history-limit 100000' 'set -g mouse off' 'set -g escape-time 0' 'set -g prefix None' 'set -g prefix2 None' 'unbind-key -a' > /tmp/.rb-tmux.conf
   tmux -f /tmp/.rb-tmux.conf new-session -d -s ratburrow "$cmd" 2>/dev/null || return 0
   tmux set-option -t ratburrow status off >/dev/null 2>&1 || true
-  exec tmux attach -t ratburrow <"$rtty"
+  tmux attach -t ratburrow <"$rtty"
+  rb_tmux_after
 }
 
 main() {
@@ -2296,7 +2312,6 @@ main() {
   trap 'echo; warn "прервано"; exit 130' INT TERM
 
   banner
-  [ -z "${RB_TMUX:-}" ] || info "Сеанс tmux: при обрыве связи работа продолжается; после переподключения запустите ту же команду, и вы вернётесь на этот экран. Отсоединиться, не останавливая: Ctrl+B, затем D. Прокрутка: Ctrl+B, затем ["
 
   preflight
   load_parts
