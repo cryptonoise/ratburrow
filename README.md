@@ -22,7 +22,7 @@
 Запуск (на каждом сервере: сначала «Подготовить сервер», затем на RELAY «Настроить защищенный канал»):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/ratburrow.sh | sudo bash
+bash <(curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/ratburrow.sh)
 ```
 
 | Выглядит как сайт | Обратный туннель | Скрытая панель |
