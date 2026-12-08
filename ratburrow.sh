@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.50"
+RB_VERSION="4.52"
 NAME="RatBurrow"
 
 set -u
@@ -2265,11 +2265,15 @@ rb_tmux_after() {  # после выхода из tmux: если работа з
   rm -f /var/tmp/.rb-screen /var/tmp/.rb-rc
   exit "${rc:-0}"
 }
-# Настройки tmux: сеанс невидим; колесо листает вывод, а любая клавиша ввода выходит из прокрутки и передаётся скрипту (ответы на вопросы не теряются)
+# Настройки tmux: сеанс невидим; колесо листает вывод, щелчки игнорируются, любая клавиша ввода выходит из прокрутки и передаётся скрипту
 rb_tmux_conf() {
   local k
   printf '%s\n' 'set -g status off' 'set -g history-limit 100000' 'set -g mouse on' 'set -g escape-time 0' 'set -g mode-keys emacs' 'set -g prefix None' 'set -g prefix2 None' 'unbind-key -a -T root'
   printf '%s\n' 'bind-key -n WheelUpPane if-shell -F -t = "#{||:#{pane_in_mode},#{mouse_any_flag}}" "send-keys -M -t =" "copy-mode -e -t ="'
+  # щелчки, протягивание и колесо вниз вне прокрутки поглощаются пустой командой, чтобы не попадать в ввод
+  for k in WheelDownPane {MouseDown,MouseUp,MouseDrag,MouseDragEnd,DoubleClick,TripleClick}{1,2,3}Pane; do
+    printf 'bind-key -n %s if-shell -F 0 ""\n' "$k"
+  done
   for k in a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . - _ / : @ , = +; do
     printf "bind-key -T copy-mode '%s' send-keys -X cancel \\; send-keys -l '%s'\n" "$k" "$k"
   done
