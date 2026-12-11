@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.52"
+RB_VERSION="4.53"
 NAME="RatBurrow"
 
 set -u
@@ -97,7 +97,6 @@ banner() {
 # а не крутится в бесконечном цикле
 rd() {
   local rc
-  [ -z "${RB_TMUX:-}" ] || tmux copy-mode -q 2>/dev/null || true   # если пользователь прокрутил экран вверх, перед вопросом вернуть его вниз
   if ( : < /dev/tty ) 2>/dev/null; then read "$@" < /dev/tty; else read "$@"; fi
   rc=$?
   if [ $rc -ne 0 ]; then
@@ -1006,10 +1005,17 @@ show_marks() {
 }
 
 menu() {
-  local has=0 c i role
+  local has=0 pf=0 c i role
   [ -f "$MARKER_FILE" ] && has=1
+  [ -f "$PREP_MARKER_FILE" ] && pf=1
   role=$(marker_get ROLE); role=${role:-relay}
-  local -a keys=(prepare install) labels=("Подготовить сервер" "Настроить защищенный канал RELAY ← BACKEND")
+  local -a keys=() labels=()
+  [ $pf -eq 1 ] || { keys+=(prepare); labels+=("Подготовить сервер"); }   # сервер уже подготовлен — пункт не нужен
+  if [ $has -eq 1 ] && [ "$role" != backend ]; then
+    keys+=(install); labels+=("Переустановить защищенный канал RELAY ← BACKEND")   # канал уже настроен: вопросы, откат обоих серверов, установка заново
+  else
+    keys+=(install); labels+=("Настроить защищенный канал RELAY ← BACKEND")
+  fi
   if [ $has -eq 1 ] && [ "$role" != backend ] && [ "${XRAY_MISMATCH:-0}" = 1 ]; then   # только если версии Xray на серверах различаются
     keys+=(update-xray); labels+=("Обновить Xray на обоих серверах: версии различаются (проба на BACKEND, откат при неудаче)")
   fi
@@ -1247,9 +1253,9 @@ check_reinstall() {
     warn "этот сервер — BACKEND уже настроенного канала (метка: $(marker_get INSTALLED_AT)); настройку нужно запускать на RELAY"
     confirm "Всё равно продолжить настройку с этого сервера?" n || { echo "  Отменено."; exit 0; }
   elif [ -f "$MARKER_FILE" ]; then
-    warn "установка уже выполнялась (метка: $(marker_get INSTALLED_AT), статус: $(marker_get STATUS))"
-    confirm "Удалить всё и установить заново?" n || { echo "  Отменено."; exit 0; }
-    do_uninstall || exit 0
+    warn "канал уже настроен (метка: $(marker_get INSTALLED_AT), статус: $(marker_get STATUS))"
+    confirm "Переустановить: откат настроек на RELAY и BACKEND, затем установка заново?" n || { echo "  Отменено."; exit 0; }
+    do_uninstall 2 || exit 0   # переустановка — всегда оба сервера, без отдельного вопроса про зону отката
     USER_PATH=""; TUNNEL_PATH=""; TUNNEL_UUID=""; VER_PATH=""   # новая установка — новые секретные пути
   fi
 }
@@ -1393,6 +1399,21 @@ site_rebuild() {
   rm -rf "$old"
   if [ -n "$seed" ] && [ "$oldn" = "$newn" ]; then echo "сайт пересоздан, название и контакты сохранены: $newn"; else echo "сайт создан заново: «$oldn» → «$newn» (сид прежнего сайта не найден или генератор изменился)"; fi
 }
+# webBasePath панели 3x-ui сейчас (нужен, чтобы пересобрать nginx-конфиг на обновлении с новым набором эндпоинтов)
+current_xui_webpath() { sqlite3 /etc/x-ui/x-ui.db "select value from settings where key='webBasePath'" 2>/dev/null; }
+
+# Новый случайный набор служебных эндпоинтов сайта и пересборка nginx-конфига с ним (секретные пути VLESS/туннеля/версии не меняются).
+# Используется при обновлении компонентов (при установке эндпоинты и так выбираются заново через run_install).
+site_endpoints_rebuild() {
+  local xw
+  EP_LIST=$(python3 "$TMPD/site-endpoints.py" 2>>"$LOG") || { echo "не удалось выбрать новые эндпоинты"; return 1; }
+  xw=$(current_xui_webpath)
+  [ -n "$xw" ] || { echo "не удалось определить путь панели 3x-ui (webBasePath)"; return 1; }
+  python3 "$TMPD/nginx-final.py" "$DOMAIN" "$xw" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" 1 "$VER_PATH" || return 1
+  lscript "$TMPD/sub-setup.sh" "$DOMAIN" https "$SUB_TITLE" >>"$LOG" 2>&1 || true   # вернуть путь подписки в конфиг сразу (иначе появится после таймера sync-sub-path)
+  echo "новые эндпоинты: $EP_LIST"
+}
+
 site_verify() {
   ensure_cmds curl || return 1  # главная отдаётся с кодом 200 по HTTPS (через собственный nginx)
   local c; c=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" 2>/dev/null)
@@ -1764,11 +1785,22 @@ _run_component_update() {
   echo
   echo "${B}Обновление компонентов до v$RB_VERSION${R}"
   thin
+  local env_os env_nginx
+  env_os=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-?}")
+  env_nginx=$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9.]*\).*#\1#p')
+  echo "  ${B}Установленное окружение${R}"
+  kv "Скрипт" "v$(marker_get COMPONENTS) → v$RB_VERSION"
+  kv "ОС" "${env_os:-?}"
+  kv "nginx" "${env_nginx:-?}"
+  kv "Xray RELAY" "$(marker_get XRAY_VERSION)"
+  kv "Xray BACKEND" "$(marker_get PEER_XRAY_VERSION)"
+  echo
   info "RELAY: chain-health запоминает версию Xray в метке (в том числе после обновления через панель 3x-ui); с BACKEND версия сверяется только при запуске скрипта; изменения — в журнале сбоев"
   info "BACKEND: сторож запоминает версию Xray моста; при запуске скрипта RELAY спрашивает её по тому же ограниченному SSH-ключу (команда «версия»)"
   info "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY); инбаунд пользователей переводится на stream-up (как туннель), параметры packet-up убираются; клиенты получают режим с подпиской — при неудачной проверке всё возвращается"
   info "RELAY: nginx перезапустится с MALLOC_* (иначе память воркера раздувается до сотен МБ из-за фрагментации heap) и окном HTTP/2 2 МБ на поток (вместо 4 МБ), кадрами 16 КБ и буфером чтения 64 КБ для XHTTP: соединения оборвутся на несколько секунд"
-  info "RELAY: сайт (Honeypot) пересоздаётся новой версией генератора: блог с записями по расписанию, обложки, форма, служебные файлы, другие имена классов; название и контакты сохраняются, если найден сид прежнего сайта; эндпоинты и секретные пути не меняются; при сбое остаётся прежний сайт"
+  info "RELAY: сайт (Honeypot) пересоздаётся новой версией генератора: блог с записями по расписанию, обложки, форма, служебные файлы, другие имена классов; название и контакты сохраняются, если найден сид прежнего сайта; при сбое остаётся прежний сайт"
+  info "RELAY: служебные эндпоинты сайта (health/status/ping и т. п.) выбираются заново — новый случайный набор путей, конфиг nginx пересобирается; секретные пути VLESS, туннеля и версии Xray не меняются"
   info "RELAY и BACKEND: fq на сетевом интерфейсе (BBR без fq работает без pacing; поднимается и при загрузке), кольцо приёма сетевой карты на максимум при загрузке"
   info "RELAY и BACKEND: zram-своп, потолок TCP-памяти и размеров сокетных буферов, защита x-ui, Xray и моста от OOM с автоперезапуском (лимиты и earlyoom версии 4.16 убираются); в инбаунде пользователей сервер буферизует не более 12 POST вне очереди вместо 30"
   [ "$TUNNEL_ROTATE" = 0 ] || info "BACKEND: соединениям моста задаётся случайный срок жизни $TUNNEL_ROTATE с (если его ещё нет в конфиге моста); мост перезапустится один раз, идущие загрузки после этого не обрываются"
@@ -1787,7 +1819,8 @@ _run_component_update() {
   step_run "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY)" install -m 755 "$TMPD/speedtest.py" /usr/local/bin/chain-speedtest || warn "chain-speedtest не установлен"
   step_run "RELAY: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" net_tune_install || warn "fq на RELAY не применён (см. лог)"
   section "Сайт (Honeypot)"
-  step_run "RELAY: сайт — пересоздание новой версией генератора (прежние эндпоинты сохраняются)" site_rebuild || warn "сайт не пересоздан (см. лог): остался прежний"
+  step_run "RELAY: сайт — пересоздание новой версией генератора" site_rebuild || warn "сайт не пересоздан (см. лог): остался прежний"
+  step_run "RELAY: новый набор служебных эндпоинтов, nginx-конфиг пересобран" site_endpoints_rebuild || warn "эндпоинты не обновлены (см. лог): остались прежние"
   step_run "RELAY: nginx — кэш и сжатие статики, форма, журнал страниц сайта" site_nginx_apply || warn "дополнения nginx для сайта не применены (см. лог)"
   step_run "RELAY: chain-site-refresh (публикация записей) и таймеры сайта" site_runtime_install || warn "таймеры сайта установлены не полностью (см. лог)"
   step_run "RELAY: первая публикация записей" /usr/local/bin/chain-site-refresh || true
@@ -2106,20 +2139,22 @@ do_uninstall_backend() {
   return 0
 }
 
-do_uninstall() {
+do_uninstall() {  # do_uninstall [принудительная зона: 2 — сразу «оба сервера», без вопроса (используется переустановкой)]
   STEP=0; TOTAL=2
   echo
   echo "${B}Откат установки${R}"
   thin
   if [ "$(marker_get ROLE)" = backend ]; then do_uninstall_backend; return $?; fi
-  local scope
-  echo "  Что откатываем?"
-  echo "  ${B}1${R}. Только RELAY (доступ к BACKEND не нужен)"
-  echo "  ${B}2${R}. Оба сервера: RELAY и BACKEND"
-  while true; do
-    rd -r -p "${B}?${R} Выберите вариант: " scope
-    case "$scope" in 1 | 2) break ;; *) fail "введите 1 или 2" ;; esac
-  done
+  local scope="${1:-}"
+  if [ -z "$scope" ]; then
+    echo "  Что откатываем?"
+    echo "  ${B}1${R}. Только RELAY (доступ к BACKEND не нужен)"
+    echo "  ${B}2${R}. Оба сервера: RELAY и BACKEND"
+    while true; do
+      rd -r -p "${B}?${R} Выберите вариант: " scope
+      case "$scope" in 1 | 2) break ;; *) fail "введите 1 или 2" ;; esac
+    done
+  fi
   local rm_xui=0 rm_web=0 reach=0 d
   d="${DOMAIN:-$(marker_get DOMAIN)}"
   if [ "$scope" = 2 ]; then
@@ -2250,80 +2285,10 @@ update_summary() {
   [ "$UPD_RC" -eq 0 ]
 }
 
-# Работа внутри tmux: при обрыве SSH скрипт продолжает выполняться; после переподключения та же команда возвращает на тот же экран.
-# Сеанс невидим: без строки состояния, без клавиш tmux; колесо мыши листает вывод; после завершения весь вывод печатается обычным текстом и остаётся в прокрутке терминала.
-# Отключение: RB_NO_TMUX=1. Не применяется внутри tmux/screen, без терминала.
-rb_tmux_after() {  # после выхода из tmux: если работа завершена (а не отсоединились), печатаем весь вывод и выходим с кодом скрипта
-  local rc=0
-  tmux has-session -t ratburrow 2>/dev/null && exit 0
-  [ "${1:-}" = shown ] || printf '\033[1A\033[2K'   # убрать «[exited]», которое tmux пишет при выходе
-  if [ -s /var/tmp/.rb-screen ]; then
-    awk '{ a[NR] = $0 } NF { n = NR } END { for (i = 1; i <= n; i++) print a[i] }' /var/tmp/.rb-screen
-    printf '\033[0m'
-  fi
-  [ -s /var/tmp/.rb-rc ] && rc=$(cat /var/tmp/.rb-rc 2>/dev/null)
-  rm -f /var/tmp/.rb-screen /var/tmp/.rb-rc
-  exit "${rc:-0}"
-}
-# Настройки tmux: сеанс невидим; колесо листает вывод, щелчки игнорируются, любая клавиша ввода выходит из прокрутки и передаётся скрипту
-rb_tmux_conf() {
-  local k
-  printf '%s\n' 'set -g status off' 'set -g history-limit 100000' 'set -g mouse on' 'set -g escape-time 0' 'set -g mode-keys emacs' 'set -g prefix None' 'set -g prefix2 None' 'unbind-key -a -T root'
-  printf '%s\n' 'bind-key -n WheelUpPane if-shell -F -t = "#{||:#{pane_in_mode},#{mouse_any_flag}}" "send-keys -M -t =" "copy-mode -e -t ="'
-  # щелчки, протягивание и колесо вниз вне прокрутки поглощаются пустой командой, чтобы не попадать в ввод
-  for k in WheelDownPane {MouseDown,MouseUp,MouseDrag,MouseDragEnd,DoubleClick,TripleClick}{1,2,3}Pane; do
-    printf 'bind-key -n %s if-shell -F 0 ""\n' "$k"
-  done
-  for k in a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . - _ / : @ , = +; do
-    printf "bind-key -T copy-mode '%s' send-keys -X cancel \\; send-keys -l '%s'\n" "$k" "$k"
-  done
-  for k in Space Enter BSpace C-c C-d C-u; do
-    printf 'bind-key -T copy-mode %s send-keys -X cancel \\; send-keys %s\n' "$k" "$k"
-  done
-}
-rb_tmux_wrap() {
-  local self cmd a rtty
-  [ "${RB_NO_TMUX:-0}" = 1 ] && return 0
-  [ -n "${TMUX:-}" ] && return 0
-  [ -n "${STY:-}" ] && return 0
-  [ -t 1 ] || return 0
-  ( : </dev/tty ) 2>/dev/null || return 0
-  rtty=$(readlink /proc/$$/fd/1 2>/dev/null)   # tmux не принимает «/dev/tty», ему нужен настоящий путь терминала (/dev/pts/N)
-  case "$rtty" in /dev/*) [ -c "$rtty" ] || return 0 ;; *) return 0 ;; esac
-  if [ -s /var/tmp/.rb-screen ] && ! { command -v tmux >/dev/null 2>&1 && tmux has-session -t ratburrow 2>/dev/null; }; then
-    rb_tmux_after shown   # работа завершилась, пока вас не было на связи: показываем её вывод
-  fi
-  if command -v tmux >/dev/null 2>&1 && tmux has-session -t ratburrow 2>/dev/null; then
-    tmux attach -t ratburrow <>"$rtty"   # <> обязательно: tmux пишет экран в этот же дескриптор
-    rb_tmux_after
-  fi
-  if ! command -v tmux >/dev/null 2>&1; then
-    info "устанавливаю tmux (если apt занят, ожидание до 5 минут)"
-    ensure_cmds tmux || true
-    command -v tmux >/dev/null 2>&1 || { warn "tmux не установлен: при обрыве SSH скрипт продолжит работу, но вернуться на этот экран будет нельзя (журнал: $LOG)"; return 0; }
-  fi
-  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-    self=$(readlink -f "${BASH_SOURCE[0]}")
-  else   # запуск через «curl | bash»: сохраняем ту же версию скрипта в файл
-    self=/var/tmp/ratburrow-run.sh
-    { curl -4 -fsSL --connect-timeout 10 --max-time 60 "$RB_PARTS_URL/ratburrow.sh" -o "$self" 2>/dev/null && [ -s "$self" ] && bash -n "$self" 2>/dev/null; } || { warn "не удалось сохранить скрипт для сеанса tmux: при обрыве SSH скрипт продолжит работу, но вернуться на экран будет нельзя"; return 0; }
-  fi
-  cmd="RB_TMUX=1 bash $(printf '%q' "$self")"
-  for a in "$@"; do cmd="$cmd $(printf '%q' "$a")"; done
-  cmd="$cmd; rc=\$?; echo \$rc > /var/tmp/.rb-rc; tmux capture-pane -J -e -p -S - > /var/tmp/.rb-screen 2>/dev/null; exit \$rc"
-  rm -f /var/tmp/.rb-screen /var/tmp/.rb-rc
-  rb_tmux_conf > /tmp/.rb-tmux.conf
-  tmux -f /tmp/.rb-tmux.conf new-session -d -s ratburrow "$cmd" 2>/dev/null || return 0
-  tmux set-option -t ratburrow status off >/dev/null 2>&1 || true
-  tmux attach -t ratburrow <>"$rtty"   # <> обязательно: tmux пишет экран в этот же дескриптор
-  rb_tmux_after
-}
-
 main() {
   [ "$(id -u)" -eq 0 ] || { echo "Запустите от root: sudo bash $0"; exit 1; }
   mkdir -p "$(dirname "$LOG")"
-  rb_tmux_wrap "$@"
-  [ -n "${RB_TMUX:-}" ] || trap '' HUP   # без tmux: обрыв SSH не должен останавливать apt и установку
+  trap '' HUP   # обрыв SSH не должен останавливать apt и установку
   ( umask 077; : > "$LOG" ); chmod 600 "$LOG"
   TMPD=$(mktemp -d /tmp/chain-setup.XXXXXX)
   trap cleanup EXIT

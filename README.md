@@ -129,7 +129,7 @@ ssh-keygen -y -f "$KEY" > "$HOME/Downloads/public.key"
 На каждом сервере отдельно запустите основной скрипт от root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/ratburrow.sh | sudo bash
+bash <(curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/ratburrow.sh)
 ```
 
 В меню выберите **«Подготовить сервер»**, задайте SSH-порт (по умолчанию `1119`) и вставьте содержимое `public.key`. Для RELAY и BACKEND можно использовать один и тот же публичный ключ. Подготовка применяется только к текущему серверу, поэтому повторите её отдельно на RELAY и BACKEND.
@@ -151,7 +151,7 @@ curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/ma
 На RELAY запустите основной скрипт от root:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/ratburrow.sh | sudo bash
+bash <(curl -fsSL https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/ratburrow.sh)
 ```
 
 В меню выберите **«Настроить защищенный канал RELAY ← BACKEND»**. Скрипт запросит параметры соединения и панели:
