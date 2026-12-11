@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.58"
+RB_VERSION="4.59"
 NAME="RatBurrow"
 
 set -u
@@ -1916,8 +1916,6 @@ xray_notice() {
     fi
   elif [ -n "$pv" ] && [ "$lv" = "$pv" ]; then
     marker_set XRAY_MISMATCH_LOGGED ""
-  elif [ "$tried" = 1 ] && [ -z "$pv" ]; then
-    warn "Не удалось узнать версию Xray на BACKEND (по SSH-ключу $key${JUMP_IP:+, через JumpHost $JUMP_IP}); сравнить версии нельзя"
   fi
 }
 
