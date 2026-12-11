@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.56"
+RB_VERSION="4.57"
 NAME="RatBurrow"
 
 set -u
@@ -977,32 +977,37 @@ refresh_marker_status() {
 }
 
 show_marks() {
-  local pf=0 cf=0 role st
+  local pf=0 cf=0 role st inst_v
   [ -f "$PREP_MARKER_FILE" ] && pf=1
   [ -f "$MARKER_FILE" ] && cf=1
   [ $pf -eq 1 ] || [ $cf -eq 1 ] || return 0
   echo
   echo "${B}Метка работы со скриптом${R}"
   thin
+  echo "  ${B}Состояние:${R}"
   if [ $pf -eq 1 ]; then
-    ok "Подготовка сервера выполнена: $(awk -F= '/^ran_at=/{print $2}' "$PREP_MARKER_FILE"), SSH-порт $(awk -F= '/^ssh_port=/{print $2}' "$PREP_MARKER_FILE")"
+    printf '  '; ok "Подготовка сервера выполнена: $(awk -F= '/^ran_at=/{print $2}' "$PREP_MARKER_FILE"), SSH-порт $(awk -F= '/^ssh_port=/{print $2}' "$PREP_MARKER_FILE")"
   fi
   if [ $cf -eq 1 ]; then
     role=$(marker_get ROLE); role=${role:-relay}
     st=$(marker_get STATUS)
+    printf '  '
     if [ "$st" = done ]; then
-      ok "Настройка защищённого канала RELAY ← BACKEND выполнена: $(marker_get INSTALLED_AT)"
+      ok "Настройка канала RELAY ← BACKEND выполнена: $(marker_get INSTALLED_AT)"
     elif [ "$st" = check-failed ]; then
-      warn "Настройка защищённого канала RELAY ← BACKEND выполнена: $(marker_get INSTALLED_AT), но сквозная проверка не прошла (см. chain-test)"
+      warn "Настройка канала RELAY ← BACKEND выполнена: $(marker_get INSTALLED_AT), но сквозная проверка не прошла (см. chain-test)"
     else
-      warn "Настройка защищённого канала RELAY ← BACKEND начата: $(marker_get INSTALLED_AT), не завершена"
+      warn "Настройка канала RELAY ← BACKEND начата: $(marker_get INSTALLED_AT), не завершена"
     fi
-    ok "роль этого сервера: ${role^^}"
-    printf '    RELAY: %s\n    BACKEND: %s\n    Домен: %s\n' "$(marker_get RELAY_IP)" "$(marker_get BACKEND_IP)" "$(marker_get DOMAIN)"
-    local inst_v; inst_v=$(marker_get COMPONENTS); [ -n "$inst_v" ] || inst_v=$(marker_get VERSION)   # версия, установленная на этом сервере
+    echo
+    echo "  ${B}Сервер:${R}"
+    printf '    Роль:     %s\n    RELAY:    %s\n    BACKEND:  %s\n    Домен:    %s\n' "${role^^}" "$(marker_get RELAY_IP)" "$(marker_get BACKEND_IP)" "$(marker_get DOMAIN)"
+    inst_v=$(marker_get COMPONENTS); [ -n "$inst_v" ] || inst_v=$(marker_get VERSION)   # версия, установленная на этом сервере
     if [ -n "$inst_v" ]; then
-      ok "Версия RatBurrow: $inst_v"
-      version_ge "$inst_v" "$RB_VERSION" || printf '  %s▲%s Доступно обновление до версии %s\n' "$YLW" "$R" "$RB_VERSION"   # только если установлена не последняя версия
+      echo
+      echo "  ${B}Версия:${R}"
+      printf '  '; ok "RatBurrow $inst_v"
+      version_ge "$inst_v" "$RB_VERSION" || printf '    %s▲%s Доступно обновление до версии %s\n' "$YLW" "$R" "$RB_VERSION"   # только если установлена не последняя версия
     fi
   fi
 }
