@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.55"
+RB_VERSION="4.56"
 NAME="RatBurrow"
 
 set -u
@@ -860,12 +860,10 @@ cleanup() {
 
 preflight() {
   # ── автопроверки окружения (без вопросов)
-  echo "${B}Проверка окружения${R}"
-  thin
   # shellcheck disable=SC1091
   . /etc/os-release 2>/dev/null || true
   if [ "${ID:-}" = "ubuntu" ]; then
-    if version_ge "${VERSION_ID:-0}" 22.04; then ok "ОС: ${PRETTY_NAME:-ubuntu}"; else die "нужна Ubuntu 22.04 или новее (найдена ${VERSION_ID:-?})"; fi
+    if version_ge "${VERSION_ID:-0}" 22.04; then :; else die "нужна Ubuntu 22.04 или новее (найдена ${VERSION_ID:-?})"; fi
   elif [ "${ID:-}" = "debian" ]; then
     warn "ОС ${PRETTY_NAME:-debian}: скрипт проверен на Ubuntu 22.04+, на Debian 12+ должен работать"
   else
@@ -874,12 +872,6 @@ preflight() {
   ensure_tools || die "не удалось установить базовые утилиты (curl, dig, ssh, openssl)"
   RELAY_IP=$(detect_relay_ip)
   valid_ip "$RELAY_IP" || die "не удалось определить внешний IP этого сервера"
-  ok "IP RELAY: $RELAY_IP"
-  local inst_v; inst_v=$(marker_get COMPONENTS); [ -n "$inst_v" ] || inst_v=$(marker_get VERSION)   # версия, установленная на этом сервере (из метки)
-  if [ -n "$inst_v" ]; then
-    if version_ge "$inst_v" "$RB_VERSION"; then ok "Версия RatBurrow: $inst_v"
-    else ok "Версия RatBurrow: $inst_v ${YLW}(▲ Возможно обновление до $RB_VERSION)${R}"; fi   # пометка только если установлена не последняя версия
-  fi
   load_conf
 
 }
@@ -990,22 +982,28 @@ show_marks() {
   [ -f "$MARKER_FILE" ] && cf=1
   [ $pf -eq 1 ] || [ $cf -eq 1 ] || return 0
   echo
-  echo "${B}Найдена метка работы со скриптом${R}"
+  echo "${B}Метка работы со скриптом${R}"
   thin
   if [ $pf -eq 1 ]; then
-    ok "Подготовка сервера: выполнена $(awk -F= '/^ran_at=/{print $2}' "$PREP_MARKER_FILE"), SSH-порт $(awk -F= '/^ssh_port=/{print $2}' "$PREP_MARKER_FILE")"
+    ok "Подготовка сервера выполнена: $(awk -F= '/^ran_at=/{print $2}' "$PREP_MARKER_FILE"), SSH-порт $(awk -F= '/^ssh_port=/{print $2}' "$PREP_MARKER_FILE")"
   fi
   if [ $cf -eq 1 ]; then
     role=$(marker_get ROLE); role=${role:-relay}
     st=$(marker_get STATUS)
     if [ "$st" = done ]; then
-      ok "Настройка защищённого канала RELAY ← BACKEND: выполнена $(marker_get INSTALLED_AT)"
+      ok "Настройка защищённого канала RELAY ← BACKEND выполнена: $(marker_get INSTALLED_AT)"
     elif [ "$st" = check-failed ]; then
-      warn "Настройка защищённого канала RELAY ← BACKEND: выполнена $(marker_get INSTALLED_AT), но сквозная проверка не прошла (см. chain-test)"
+      warn "Настройка защищённого канала RELAY ← BACKEND выполнена: $(marker_get INSTALLED_AT), но сквозная проверка не прошла (см. chain-test)"
     else
-      warn "Настройка защищённого канала RELAY ← BACKEND: начата $(marker_get INSTALLED_AT), не завершена"
+      warn "Настройка защищённого канала RELAY ← BACKEND начата: $(marker_get INSTALLED_AT), не завершена"
     fi
-    info "роль этого сервера: ${role^^}; RELAY $(marker_get RELAY_IP), BACKEND $(marker_get BACKEND_IP), домен $(marker_get DOMAIN)"
+    ok "роль этого сервера: ${role^^}"
+    printf '    RELAY: %s\n    BACKEND: %s\n    Домен: %s\n' "$(marker_get RELAY_IP)" "$(marker_get BACKEND_IP)" "$(marker_get DOMAIN)"
+    local inst_v; inst_v=$(marker_get COMPONENTS); [ -n "$inst_v" ] || inst_v=$(marker_get VERSION)   # версия, установленная на этом сервере
+    if [ -n "$inst_v" ]; then
+      ok "Версия RatBurrow: $inst_v"
+      version_ge "$inst_v" "$RB_VERSION" || printf '  %s▲%s Доступно обновление до версии %s\n' "$YLW" "$R" "$RB_VERSION"   # только если установлена не последняя версия
+    fi
   fi
 }
 
@@ -1929,7 +1927,6 @@ startup_checks() {
   fi
   if components_old; then
     echo
-    warn "Эта установка сделана более ранней версией скрипта: в метке нет версий Xray, оповещения о расхождении версий не работают"
     UPD_W0=${#WARN_LIST[@]}; UPD_F0=${#FAIL_LIST[@]}
     run_component_update; UPD_RC=$?; UPD_DONE=1
   fi
