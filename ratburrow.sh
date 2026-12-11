@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.53"
+RB_VERSION="4.54"
 NAME="RatBurrow"
 
 set -u
@@ -101,7 +101,7 @@ rd() {
   rc=$?
   if [ $rc -ne 0 ]; then
     echo
-    die "ввод недоступен (терминал закрыт). Запустите скрипт в интерактивной сессии: bash burrow.sh"
+    die "ввод недоступен (терминал закрыт). Запустите скрипт в интерактивной сессии: bash ratburrow.sh"
   fi
 }
 
@@ -1252,11 +1252,6 @@ check_reinstall() {
   if [ -f "$MARKER_FILE" ] && [ "$(marker_get ROLE)" = backend ]; then
     warn "этот сервер — BACKEND уже настроенного канала (метка: $(marker_get INSTALLED_AT)); настройку нужно запускать на RELAY"
     confirm "Всё равно продолжить настройку с этого сервера?" n || { echo "  Отменено."; exit 0; }
-  elif [ -f "$MARKER_FILE" ]; then
-    warn "канал уже настроен (метка: $(marker_get INSTALLED_AT), статус: $(marker_get STATUS))"
-    confirm "Переустановить: откат настроек на RELAY и BACKEND, затем установка заново?" n || { echo "  Отменено."; exit 0; }
-    do_uninstall 2 || exit 0   # переустановка — всегда оба сервера, без отдельного вопроса про зону отката
-    USER_PATH=""; TUNNEL_PATH=""; TUNNEL_UUID=""; VER_PATH=""   # новая установка — новые секретные пути
   fi
 }
 
@@ -1370,34 +1365,25 @@ EOT
   systemctl enable --now chain-site-refresh.timer chain-site-warm.timer >/dev/null 2>&1 || true
 }
 site_nginx_apply() { site_deps || return 1; python3 "$TMPD/site-nginx.py"; }
-site_recover_seed() {  # сид прежнего сайта: файл сайта (с версии 0.6) или журнал установки
-  local s="" root="/var/www/honeypot/$DOMAIN"
-  [ -s "$root/.site/seed" ] && s=$(head -n1 "$root/.site/seed")
-  if [ -z "$s" ] && [ -f "$LOG" ]; then s=$(grep -a -E 'Сид: +[0-9]+' "$LOG" | tail -n1 | sed -E 's/.*Сид: +([0-9]+).*/\1/'); fi
-  case "$s" in ''|*[!0-9]*) s="" ;; esac
-  printf '%s' "$s"
-}
-# Пересоздание сайта новой версией генератора: сначала во временный каталог, затем замена; эндпоинты (.ep) переносятся, при сбое остаётся прежний сайт
+# Пересоздание сайта новой версией генератора с новым случайным сидом (новый дизайн, название, контакты): сначала во временный каталог, затем замена; при сбое остаётся прежний сайт. Эндпоинты выбираются заново отдельным шагом (site_endpoints_rebuild)
 site_rebuild() {
   site_deps || { echo "не удалось установить зависимости сайта (python3, curl, nginx)"; return 1; }
-  local root="/var/www/honeypot/$DOMAIN" new="/var/www/honeypot/.rb-new-$DOMAIN" old="/var/www/honeypot/.rb-old-$DOMAIN" seed oldn newn
+  local root="/var/www/honeypot/$DOMAIN" new="/var/www/honeypot/.rb-new-$DOMAIN" old="/var/www/honeypot/.rb-old-$DOMAIN" oldn newn
   [ -d "$root" ] || { echo "каталог сайта не найден: $root"; return 1; }
   rm -rf "$new" "$old"
   HP_PROXY=$(github_proxy_open)
   if ! honeypot_fetch; then github_proxy_close "$HP_PROXY"; HP_PROXY=""; return 1; fi
   github_proxy_close "$HP_PROXY"; HP_PROXY=""
-  seed=$(site_recover_seed)
   oldn=$(sed -n 's/.*og:site_name" content="\([^"]*\)".*/\1/p' "$root/index.html" | head -n1)
-  env HONEYPOT_DRYRUN=1 HONEYPOT_WEBROOT="$new" ${seed:+HONEYPOT_SEED=$seed} bash "$TMPD/rb-honeypot.sh" "$DOMAIN" || { rm -rf "$new"; return 1; }
+  env HONEYPOT_DRYRUN=1 HONEYPOT_WEBROOT="$new" bash "$TMPD/rb-honeypot.sh" "$DOMAIN" || { rm -rf "$new"; return 1; }
   [ -s "$new/index.html" ] || { echo "генератор не создал index.html"; rm -rf "$new"; return 1; }
   newn=$(sed -n 's/.*og:site_name" content="\([^"]*\)".*/\1/p' "$new/index.html" | head -n1)
-  [ -d "$root/.ep" ] && cp -a "$root/.ep" "$new/.ep"
   if ! mv "$root" "$old" || ! mv "$new" "$root"; then
     [ -d "$root" ] || mv "$old" "$root"
     echo "замена каталога сайта не удалась, прежний сайт возвращён"; return 1
   fi
   rm -rf "$old"
-  if [ -n "$seed" ] && [ "$oldn" = "$newn" ]; then echo "сайт пересоздан, название и контакты сохранены: $newn"; else echo "сайт создан заново: «$oldn» → «$newn» (сид прежнего сайта не найден или генератор изменился)"; fi
+  echo "сайт создан заново (новый дизайн, название и контакты): «$oldn» → «$newn»"
 }
 # webBasePath панели 3x-ui сейчас (нужен, чтобы пересобрать nginx-конфиг на обновлении с новым набором эндпоинтов)
 current_xui_webpath() { sqlite3 /etc/x-ui/x-ui.db "select value from settings where key='webBasePath'" 2>/dev/null; }
@@ -1405,11 +1391,18 @@ current_xui_webpath() { sqlite3 /etc/x-ui/x-ui.db "select value from settings wh
 # Новый случайный набор служебных эндпоинтов сайта и пересборка nginx-конфига с ним (секретные пути VLESS/туннеля/версии не меняются).
 # Используется при обновлении компонентов (при установке эндпоинты и так выбираются заново через run_install).
 site_endpoints_rebuild() {
-  local xw
+  local xw bak="$TMPD/endpoints.old"
+  cp -f /etc/chain-site.endpoints "$bak" 2>/dev/null || : > "$bak"
   EP_LIST=$(python3 "$TMPD/site-endpoints.py" 2>>"$LOG") || { echo "не удалось выбрать новые эндпоинты"; return 1; }
   xw=$(current_xui_webpath)
-  [ -n "$xw" ] || { echo "не удалось определить путь панели 3x-ui (webBasePath)"; return 1; }
-  python3 "$TMPD/nginx-final.py" "$DOMAIN" "$xw" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" 1 "$VER_PATH" || return 1
+  if [ -z "$xw" ]; then
+    [ -s "$bak" ] && cp -f "$bak" /etc/chain-site.endpoints
+    echo "не удалось определить путь панели 3x-ui (webBasePath): прежние эндпоинты оставлены"; return 1
+  fi
+  if ! python3 "$TMPD/nginx-final.py" "$DOMAIN" "$xw" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" 1 "$VER_PATH"; then
+    [ -s "$bak" ] && cp -f "$bak" /etc/chain-site.endpoints
+    echo "nginx не принял новый набор: возвращены прежние эндпоинты"; return 1
+  fi
   lscript "$TMPD/sub-setup.sh" "$DOMAIN" https "$SUB_TITLE" >>"$LOG" 2>&1 || true   # вернуть путь подписки в конфиг сразу (иначе появится после таймера sync-sub-path)
   echo "новые эндпоинты: $EP_LIST"
 }
@@ -1482,11 +1475,38 @@ honeypot_stage() {
   done
 }
 
-run_install() {
+# Откат прежней установки на обоих серверах перед установкой заново (без выхода из скрипта): к этому моменту вопросы уже заданы.
+# Откат идёт на прежний BACKEND и прежний домен из метки (если их изменили при ответах), затем возвращаются новые значения.
+reinstall_rollback() {  # reinstall_rollback ПРЕЖНИЙ_BACKEND_IP ПРЕЖНИЙ_ПОРТ ПРЕЖНИЙ_ДОМЕН
+  local oip="$1" oport="$2" odom="$3" nip="$BACKEND_IP" nport="$BACKEND_PORT" ndom="$DOMAIN" rm_xui=0
+  [ "${XUI_BY_SCRIPT:-1}" != 0 ] && [ -d /usr/local/x-ui ] && rm_xui=1
+  section "Откат прежней установки"
+  if [ -n "$oip" ] && valid_ip "$oip"; then BACKEND_IP="$oip"; fi
+  if [ -n "$oport" ] && valid_port "$oport"; then BACKEND_PORT="$oport"; fi
+  ssh_connect
+  step_run "BACKEND: удаление моста, служебных команд и настроек" backend_uninstall || warn "часть действий на BACKEND не выполнена (см. лог)"
+  [ -z "$odom" ] || DOMAIN="$odom"
+  step_run "RELAY: удаление служебных команд, сайта, настроек сети" relay_uninstall "$rm_xui" 1 || warn "часть действий на RELAY не выполнена (см. лог)"
+  BACKEND_IP="$nip"; BACKEND_PORT="$nport"; DOMAIN="$ndom"
+  ssh_opts
+  ok "прежняя установка откачена на обоих серверах"
+}
+
+run_install() {  # run_install [reinstall] — reinstall: канал уже настроен; вопросы → откат обоих серверов → установка заново
+  local RE=0 OLD_IP="" OLD_PORT="" OLD_DOM=""
   INSTALL_KIND="chain"
   STEP=0; TOTAL=11
-  check_reinstall
-  STEP=0; TOTAL=11
+  if [ "${1:-}" = reinstall ]; then
+    RE=1; TOTAL=12
+    OLD_IP=$(marker_get BACKEND_IP); OLD_PORT=$(marker_get BACKEND_PORT); OLD_DOM=$(marker_get DOMAIN)
+    USER_PATH=""; TUNNEL_PATH=""; TUNNEL_UUID=""; VER_PATH=""   # новые секретные пути (прежние остаются только до отката)
+    echo
+    echo "${B}Переустановка защищённого канала RELAY ← BACKEND${R}"
+    thin
+    info "Сначала параметры, затем откат прежней установки на RELAY и BACKEND и установка заново"
+  else
+    check_reinstall
+  fi
   # панель 3x-ui, установленная скриптом, удаляется откатом; найденная до запуска скрипта — не трогается
   XUI_BY_SCRIPT=$(marker_get XUI_BY_SCRIPT)
   if [ -z "$XUI_BY_SCRIPT" ]; then if [ -d /usr/local/x-ui ]; then XUI_BY_SCRIPT=0; else XUI_BY_SCRIPT=1; fi; fi
@@ -1537,7 +1557,7 @@ run_install() {
   # ── сводка
   echo
   rule
-  printf '  %sПлан установки%s\n' "$B" "$R"
+  printf '  %s%s%s\n' "$B" "$([ $RE -eq 1 ] && echo "План переустановки" || echo "План установки")" "$R"
   rule
   kv "RELAY" "$RELAY_IP  (nginx, 3x-ui, Honeypot; ufw: SSH, 80, 443)"
   kv "BACKEND" "$BACKEND_IP  (SSH :$BACKEND_PORT; мост Xray сам подключается к RELAY)"
@@ -1549,10 +1569,16 @@ run_install() {
   print_reverse_tunnel_plan
   rule
   echo
-  confirm "Всё верно, начать установку?" || { echo "  Отменено."; exit 0; }
-  write_marker in-progress
+  if [ $RE -eq 1 ]; then
+    kv "Откат" "прежняя установка будет удалена на RELAY и BACKEND (панель, пользователи, сайт, сертификат), затем установка заново"
+    confirm "Всё верно, откатить и установить заново?" || { echo "  Отменено."; exit 0; }
+  else
+    confirm "Всё верно, начать установку?" || { echo "  Отменено."; exit 0; }
+  fi
 
   make_scripts
+  [ $RE -eq 0 ] || reinstall_rollback "$OLD_IP" "$OLD_PORT" "$OLD_DOM"
+  write_marker in-progress
 
   # [1] SSH
   section "Подключение к BACKEND"
@@ -1789,7 +1815,7 @@ _run_component_update() {
   env_os=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-?}")
   env_nginx=$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9.]*\).*#\1#p')
   echo "  ${B}Установленное окружение${R}"
-  kv "Скрипт" "v$(marker_get COMPONENTS) → v$RB_VERSION"
+  kv "Скрипт" "v$(marker_get COMPONENTS | grep . || marker_get VERSION | grep . || echo ?) → v$RB_VERSION"
   kv "ОС" "${env_os:-?}"
   kv "nginx" "${env_nginx:-?}"
   kv "Xray RELAY" "$(marker_get XRAY_VERSION)"
@@ -1799,8 +1825,8 @@ _run_component_update() {
   info "BACKEND: сторож запоминает версию Xray моста; при запуске скрипта RELAY спрашивает её по тому же ограниченному SSH-ключу (команда «версия»)"
   info "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY); инбаунд пользователей переводится на stream-up (как туннель), параметры packet-up убираются; клиенты получают режим с подпиской — при неудачной проверке всё возвращается"
   info "RELAY: nginx перезапустится с MALLOC_* (иначе память воркера раздувается до сотен МБ из-за фрагментации heap) и окном HTTP/2 2 МБ на поток (вместо 4 МБ), кадрами 16 КБ и буфером чтения 64 КБ для XHTTP: соединения оборвутся на несколько секунд"
-  info "RELAY: сайт (Honeypot) пересоздаётся новой версией генератора: блог с записями по расписанию, обложки, форма, служебные файлы, другие имена классов; название и контакты сохраняются, если найден сид прежнего сайта; при сбое остаётся прежний сайт"
-  info "RELAY: служебные эндпоинты сайта (health/status/ping и т. п.) выбираются заново — новый случайный набор путей, конфиг nginx пересобирается; секретные пути VLESS, туннеля и версии Xray не меняются"
+  info "RELAY: сайт (Honeypot) пересоздаётся новой версией генератора: блог с записями по расписанию, обложки, форма, служебные файлы, другие имена классов; дизайн, название и контакты создаются заново; при сбое остаётся прежний сайт"
+  info "RELAY: служебные эндпоинты сайта (health/status/ping и т. п.) выбираются заново — новый случайный набор путей, конфиг nginx пересобирается, старые файлы эндпоинтов удаляются; секретные пути VLESS, туннеля и версии Xray не меняются"
   info "RELAY и BACKEND: fq на сетевом интерфейсе (BBR без fq работает без pacing; поднимается и при загрузке), кольцо приёма сетевой карты на максимум при загрузке"
   info "RELAY и BACKEND: zram-своп, потолок TCP-памяти и размеров сокетных буферов, защита x-ui, Xray и моста от OOM с автоперезапуском (лимиты и earlyoom версии 4.16 убираются); в инбаунде пользователей сервер буферизует не более 12 POST вне очереди вместо 30"
   [ "$TUNNEL_ROTATE" = 0 ] || info "BACKEND: соединениям моста задаётся случайный срок жизни $TUNNEL_ROTATE с (если его ещё нет в конфиге моста); мост перезапустится один раз, идущие загрузки после этого не обрываются"
@@ -2139,22 +2165,20 @@ do_uninstall_backend() {
   return 0
 }
 
-do_uninstall() {  # do_uninstall [принудительная зона: 2 — сразу «оба сервера», без вопроса (используется переустановкой)]
+do_uninstall() {
   STEP=0; TOTAL=2
   echo
   echo "${B}Откат установки${R}"
   thin
   if [ "$(marker_get ROLE)" = backend ]; then do_uninstall_backend; return $?; fi
-  local scope="${1:-}"
-  if [ -z "$scope" ]; then
-    echo "  Что откатываем?"
-    echo "  ${B}1${R}. Только RELAY (доступ к BACKEND не нужен)"
-    echo "  ${B}2${R}. Оба сервера: RELAY и BACKEND"
-    while true; do
-      rd -r -p "${B}?${R} Выберите вариант: " scope
-      case "$scope" in 1 | 2) break ;; *) fail "введите 1 или 2" ;; esac
-    done
-  fi
+  local scope
+  echo "  Что откатываем?"
+  echo "  ${B}1${R}. Только RELAY (доступ к BACKEND не нужен)"
+  echo "  ${B}2${R}. Оба сервера: RELAY и BACKEND"
+  while true; do
+    rd -r -p "${B}?${R} Выберите вариант: " scope
+    case "$scope" in 1 | 2) break ;; *) fail "введите 1 или 2" ;; esac
+  done
   local rm_xui=0 rm_web=0 reach=0 d
   d="${DOMAIN:-$(marker_get DOMAIN)}"
   if [ "$scope" = 2 ]; then
@@ -2308,7 +2332,7 @@ main() {
   menu
   case "$MODE" in
     prepare) run_prepare ;;
-    install) run_install ;;
+    install) if [ -f "$MARKER_FILE" ] && [ "$(marker_get ROLE)" != backend ]; then run_install reinstall; else run_install; fi ;;
     uninstall) do_uninstall ;;
     update-xray) run_update_xray ;;
     commands) run_service_commands ;;
