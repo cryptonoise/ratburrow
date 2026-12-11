@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.59"
+RB_PART_VERSION="4.60"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -2837,6 +2837,125 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 __CHAIN_EOF_FAILCLOSED_PY__
+
+  cat > "$D/xray-compare.sh" <<'__CHAIN_EOF_XRAY_COMPARE__'
+#!/bin/bash
+# chain-xray-compare — сравнение версий Xray на RELAY и BACKEND (запускается на RELAY).
+# Спрашивает приватный SSH-ключ root для BACKEND (путь к файлу или вставка целиком), подключается к BACKEND;
+# если подключиться не удалось — предлагает JumpHost (промежуточный сервер, через который доступен BACKEND).
+# Использование: chain-xray-compare
+set -u
+MARKER="${MARKER_FILE:-/root/.chain-setup.installed}"
+CONF="${CONF_FILE:-/root/.chain-setup.conf}"
+if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; RD=$'\e[31m'; B=$'\e[1m'; N=$'\e[0m'; else G=; Y=; RD=; B=; N=; fi
+mget() { sed -n "s/^$1=//p" "$MARKER" 2>/dev/null | head -n1; }
+mset() { local k=$1 v=$2; if grep -q "^$k=" "$MARKER" 2>/dev/null; then sed -i "s|^$k=.*|$k=$v|" "$MARKER"; else printf '%s=%s\n' "$k" "$v" >> "$MARKER"; fi; }
+vre='^[0-9]+\.[0-9]+\.[0-9]+$'
+[ "$(id -u)" -eq 0 ] || { echo "Запустите от root: sudo chain-xray-compare"; exit 1; }
+[ -f "$MARKER" ] || { echo "${RD}✖${N} метка установки не найдена: команда запускается на RELAY настроенного канала"; exit 1; }
+[ "$(mget ROLE)" != backend ] || { echo "${RD}✖${N} это BACKEND; команда запускается на RELAY (на BACKEND: chain-update-bridge --status)"; exit 1; }
+[ -t 0 ] || [ -r /dev/tty ] || { echo "${RD}✖${N} нужен интерактивный терминал"; exit 1; }
+IP=$(mget BACKEND_IP); PORT=$(mget BACKEND_PORT); PORT=${PORT:-22}
+[ -n "$IP" ] || { echo "${RD}✖${N} в метке нет адреса BACKEND"; exit 1; }
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+
+# версия Xray ядра 3x-ui на RELAY
+lv=""
+for b in /usr/local/x-ui/bin/xray-linux-*; do
+  case "$b" in *.prev) continue ;; esac
+  [ -x "$b" ] && lv=$("$b" version 2>/dev/null | awk 'NR==1{print $2}')
+  break
+done
+[[ "$lv" =~ $vre ]] || { echo "${RD}✖${N} не удалось определить версию Xray на RELAY"; exit 1; }
+
+KEY=""
+read_key() {
+  local line def="" f tries=0
+  f=$(sed -n 's/^KEY_PATH=//p' "$CONF" 2>/dev/null | head -n1)
+  [ -n "$f" ] && [ -f "$f" ] && def=$f
+  if [ -z "$def" ]; then
+    for f in /root/.ssh/id_ed25519 /root/.ssh/id_rsa /root/.ssh/id_ecdsa; do [ -f "$f" ] && { def=$f; break; }; done
+  fi
+  while [ $tries -lt 5 ]; do
+    tries=$((tries + 1))
+    echo "${B}?${N} Приватный ключ root для BACKEND: путь к файлу или вставьте ключ целиком (ввод скрыт)"
+    [ -n "$def" ] && echo "  Enter — использовать $def"
+    IFS= read -r -s line </dev/tty || return 1
+    echo
+    line=${line//$'\r'/}
+    if [ -z "$line" ]; then
+      if [ -n "$def" ]; then KEY=$def; else echo "${RD}✖${N} ключ не указан"; continue; fi
+    elif [[ "$line" == -----BEGIN* ]]; then
+      KEY="$TMP/key"; printf '%s\n' "$line" > "$KEY"
+      while IFS= read -r -s line </dev/tty; do
+        line=${line//$'\r'/}
+        printf '%s\n' "$line" >> "$KEY"
+        [[ "$line" == -----END* ]] && break
+      done
+      echo; chmod 600 "$KEY"
+    elif [ -f "$line" ]; then
+      KEY=$line
+    else
+      echo "${RD}✖${N} файл не найден: $line"; continue
+    fi
+    if ssh-keygen -y -P "" -f "$KEY" >/dev/null 2>&1; then echo "${G}✔${N} ключ принят"; return 0; fi
+    echo "${RD}✖${N} ключ не читается (неверный формат или защищён паролем — такие не поддерживаются)"
+    KEY=""
+  done
+  return 1
+}
+
+# запрос версии на BACKEND: прямое подключение или через JumpHost ($1 — адрес JumpHost, пусто — напрямую)
+ERR=""
+ask_version() {
+  local jump="${1:-}" out px=()
+  [ -z "$jump" ] || px=(-o "ProxyCommand=ssh -i $KEY -p $PORT -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -W %h:%p root@$jump")
+  out=$(timeout 45 ssh -i "$KEY" -p "$PORT" "${px[@]}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 "root@$IP" '/usr/local/bin/chain-xray version' 2>"$TMP/err")
+  ERR=$(tail -n1 "$TMP/err" 2>/dev/null)
+  pv=$(printf '%s\n' "$out" | awk 'NR==1{print $2}')
+  [[ "$pv" =~ $vre ]]
+}
+
+echo
+echo "${B}Сравнение версий Xray${N}"
+echo "────────────────────────────────────────────────────────────"
+read_key || { echo "${RD}✖${N} ключ не получен"; exit 1; }
+pv=""; jump=""
+echo "  Подключение к BACKEND $IP:$PORT…"
+if ! ask_version ""; then
+  echo "${Y}▲${N} не удалось подключиться к BACKEND напрямую${ERR:+: $ERR}"
+  while true; do
+    printf '%s?%s Подключиться через JumpHost? [Y/n]: ' "$B" "$N"
+    IFS= read -r ans </dev/tty || exit 1
+    case "$ans" in n | N | no | нет) break ;; esac
+    printf '%s?%s Адрес JumpHost (доступ по тому же ключу, порт %s): ' "$B" "$N" "$PORT"
+    IFS= read -r jump </dev/tty || exit 1
+    jump=${jump//[[:space:]]/}
+    [[ "$jump" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "${RD}✖${N} некорректный адрес"; continue; }
+    echo "  Подключение к BACKEND через $jump…"
+    if ask_version "$jump"; then break; fi
+    echo "${Y}▲${N} не удалось и через JumpHost $jump${ERR:+: $ERR}"
+    jump=""
+  done
+fi
+echo
+if [[ ! "$pv" =~ $vre ]]; then
+  echo "  RELAY    $lv"
+  echo "  BACKEND  не удалось узнать"
+  echo "${Y}▲${N} версии сравнить не удалось"
+  exit 2
+fi
+echo "  RELAY    $lv"
+echo "  BACKEND  $pv${jump:+  (через JumpHost $jump)}"
+mset PEER_XRAY_VERSION "$pv" 2>/dev/null || true
+if [ "$lv" = "$pv" ]; then
+  echo "${G}✔${N} Версии совпадают"
+  exit 0
+fi
+echo "${Y}▲${N} Версии различаются"
+echo "  Привести BACKEND к версии RELAY: на BACKEND выполните chain-update-bridge, либо пункт «Обновить Xray» в меню ratburrow.sh на RELAY"
+exit 3
+__CHAIN_EOF_XRAY_COMPARE__
 
   cat > "$D/speedtest.py" <<'__CHAIN_EOF_SPEEDTEST_PY__'
 #!/usr/bin/env python3

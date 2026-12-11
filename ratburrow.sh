@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.59"
+RB_VERSION="4.60"
 NAME="RatBurrow"
 
 set -u
@@ -934,7 +934,7 @@ print_service_commands() {
     echo "     chain-set-backend IP|any     сменить IP BACKEND, которому разрешён туннельный путь (any — без ограничения)"
     echo "     chain-site-refresh           обновить страницы «живого» сайта (то же делает таймер раз в 5 минут)"
     echo "     sync-sub-path                прописать пути подписки из 3x-ui в nginx (таймер; вручную — после смены путей в панели)"
-    echo "     chain-xray-version           записать версию Xray релея (срабатывает сама при обновлении ядра панели)"
+    echo "     chain-xray-compare           сравнить версии Xray на RELAY и BACKEND: просит ключ BACKEND, при неудаче подключения предлагает JumpHost"
   fi
   if [ "$want" != relay ]; then
     echo "   BACKEND$([ "$want" = both ] && echo ":" || echo " (этот сервер):")"
@@ -1665,6 +1665,7 @@ run_install() {  # run_install [reinstall] — reinstall: канал уже на
   step_run "chain-health, автотест после перезагрузки, проверка сертификата, счётчик соединений" lscript "$TMPD/health-relay.sh" "$VER_PATH" || warn "chain-health установлен не полностью (см. лог)"
   install -m 755 "$TMPD/failclosed.py" /usr/local/bin/chain-failclosed
   install -m 755 "$TMPD/speedtest.py" /usr/local/bin/chain-speedtest
+  install -m 755 "$TMPD/xray-compare.sh" /usr/local/bin/chain-xray-compare
 
   # [10] мост на BACKEND
   section "BACKEND: мост Xray"
@@ -1851,6 +1852,7 @@ _run_component_update() {
   step_run "RELAY: nginx — возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 2 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
   step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
   step_run "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY)" install -m 755 "$TMPD/speedtest.py" /usr/local/bin/chain-speedtest || warn "chain-speedtest не установлен"
+  step_run "RELAY: chain-xray-compare (сравнение версий Xray на RELAY и BACKEND)" install -m 755 "$TMPD/xray-compare.sh" /usr/local/bin/chain-xray-compare || warn "chain-xray-compare не установлен"
   step_run "RELAY: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" net_tune_install || warn "fq на RELAY не применён (см. лог)"
   section "Сайт (Honeypot)"
   step_run "RELAY: сайт — пересоздание новой версией генератора" site_rebuild || warn "сайт не пересоздан (см. лог): остался прежний"
@@ -2122,7 +2124,7 @@ relay_uninstall() {  # relay_uninstall rm_xui rm_web
   rm -f /var/log/chain-incidents.log /var/log/chain-incidents.log.*
   rm -f /etc/systemd/system/chain-health.service /etc/systemd/system/chain-health.timer /usr/local/bin/chain-health /run/chain-health.lock
   rm -f /etc/systemd/system/chain-xray-version.service /etc/systemd/system/chain-xray-version.timer /etc/systemd/system/chain-xray-version.path \
-    /usr/local/bin/chain-xray-version /etc/chain-site.endpoints
+    /usr/local/bin/chain-xray-version /usr/local/bin/chain-xray-compare /etc/chain-site.endpoints
   rm -f /etc/systemd/system/chain-site-warm.service /etc/systemd/system/chain-site-warm.timer /etc/nginx/snippets/chain-site-extras.conf /etc/nginx/sites-available/xpn.conf.bak-site /var/log/nginx/site-access.log*
   rm -f /etc/systemd/system/chain-site-refresh.service /etc/systemd/system/chain-site-refresh.timer \
     /etc/systemd/system/sync-sub-path.service /etc/systemd/system/sync-sub-path.timer \
