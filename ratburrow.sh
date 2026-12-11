@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.57"
+RB_VERSION="4.58"
 NAME="RatBurrow"
 
 set -u
@@ -1883,7 +1883,8 @@ components_old() {  # метка есть, а версии компоненто�
 # ограниченному ключу. При совпадении ничего не выводится; при расхождении — предупреждение, запись в журнале и пункт меню «Обновить Xray» (XRAY_MISMATCH=1).
 XRAY_MISMATCH=0
 xray_notice() {
-  local lv pv now out key=/root/.ssh/chain-restart ip port tried=0
+  local lv pv now out key=/root/.ssh/chain-restart ip port tried=0 px=()
+  [ -z "$JUMP_IP" ] || px=(-o "ProxyCommand=$(jump_proxy)")   # если в этом запуске BACKEND достигался через JumpHost — версия спрашивается тем же путём
   XRAY_MISMATCH=0
   now=$(date +%s)
   lv=$(marker_get XRAY_VERSION); pv=$(marker_get PEER_XRAY_VERSION)
@@ -1901,7 +1902,7 @@ xray_notice() {
     if systemctl cat chain-bridge >/dev/null 2>&1; then
       out=$(/usr/local/bin/chain-xray version 2>/dev/null | awk 'NR==1{print $2}')
     elif [ -r "$key" ] && [ -n "$ip" ]; then
-      out=$(timeout 25 ssh -i "$key" -p "${port:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "root@$ip" version 2>/dev/null | sed -n 's/^xray=//p' | head -n1)
+      out=$(timeout 40 ssh -i "$key" -p "${port:-22}" "${px[@]}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "root@$ip" version 2>/dev/null | sed -n 's/^xray=//p' | head -n1)
     fi
     if [[ "$out" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then marker_set PEER_XRAY_VERSION "$out"; marker_set PEER_XRAY_SEEN "$now"; pv=$out; else pv=""; fi
   fi
@@ -1916,7 +1917,7 @@ xray_notice() {
   elif [ -n "$pv" ] && [ "$lv" = "$pv" ]; then
     marker_set XRAY_MISMATCH_LOGGED ""
   elif [ "$tried" = 1 ] && [ -z "$pv" ]; then
-    warn "Не удалось узнать версию Xray на BACKEND (по SSH-ключу $key); сравнить версии нельзя"
+    warn "Не удалось узнать версию Xray на BACKEND (по SSH-ключу $key${JUMP_IP:+, через JumpHost $JUMP_IP}); сравнить версии нельзя"
   fi
 }
 
