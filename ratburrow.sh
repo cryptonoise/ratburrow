@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.54"
+RB_VERSION="4.55"
 NAME="RatBurrow"
 
 set -u
@@ -875,6 +875,11 @@ preflight() {
   RELAY_IP=$(detect_relay_ip)
   valid_ip "$RELAY_IP" || die "не удалось определить внешний IP этого сервера"
   ok "IP RELAY: $RELAY_IP"
+  local inst_v; inst_v=$(marker_get COMPONENTS); [ -n "$inst_v" ] || inst_v=$(marker_get VERSION)   # версия, установленная на этом сервере (из метки)
+  if [ -n "$inst_v" ]; then
+    if version_ge "$inst_v" "$RB_VERSION"; then ok "Версия RatBurrow: $inst_v"
+    else ok "Версия RatBurrow: $inst_v ${YLW}(▲ Возможно обновление до $RB_VERSION)${R}"; fi   # пометка только если установлена не последняя версия
+  fi
   load_conf
 
 }
