@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.62"
+RB_PART_VERSION="4.63"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -1688,6 +1688,8 @@ cat > /usr/local/bin/chain-health <<'EOT_H'
 # (отдельный ключ /root/.ssh/chain-restart; на BACKEND он разрешает только одну команду — перезапуск моста).
 #   chain-health          обновить состояние
 #   chain-health --show   показать состояние (его выводит и chain-status)
+# Адаптивность: при высокой нагрузке (передача данных, ЦПУ, ОЗУ) сторож не рвёт соединения. Сквозная проверка откладывается и сбоем не считается,
+# перезапуск моста откладывается, а скорость потоков мягко ограничивается (fq maxrate на основном интерфейсе) и возвращается, когда нагрузка спадает.
 H=${CHAIN_HEALTH_FILE:-/var/lib/chain/health}
 ST=${CHAIN_HEALTH_STATE:-/var/lib/chain/state}
 MET=${CHAIN_HEALTH_METRICS:-/var/lib/chain/metrics}
@@ -1701,12 +1703,19 @@ sv() { sed -n "s/^$1=//p" "$ST" 2>/dev/null | head -n1; }
 setst() { { grep -v "^$1=" "$ST" 2>/dev/null || true; printf '%s=%s\n' "$1" "$2"; } > "$ST.tmp" && mv -f "$ST.tmp" "$ST"; }
 inc() { /usr/local/bin/chain-incident "$@" >/dev/null 2>&1 || true; }
 MARK=${CHAIN_MARKER_FILE:-/root/.chain-setup.installed}
+GOV_RATES=(0 40 20 10)   # ограничение скорости на каждый поток, Мбит/с, по уровням регулятора (0 — без ограничения)
+GOVF=${CHAIN_GOV_FILE:-/run/chain-governor}   # состояние регулятора: в /run, после перезагрузки ограничения нет и состояние сбрасывается само
+gget() { sed -n "s/^$1=//p" "$GOVF" 2>/dev/null | head -n1; }
+gset() { { grep -v "^$1=" "$GOVF" 2>/dev/null || true; printf '%s=%s\n' "$1" "$2"; } > "$GOVF.tmp" && mv -f "$GOVF.tmp" "$GOVF"; }
 mget() { sed -n "s/^$1=//p" "$MARK" 2>/dev/null | head -n1; }
 mset() { [ -f "$MARK" ] || return 0; if grep -q "^$1=" "$MARK"; then sed -i "s|^$1=.*|$1=$2|" "$MARK"; else printf '%s=%s\n' "$1" "$2" >> "$MARK"; fi; }
 if [ "${1:-}" = "--show" ]; then
   if [ ! -r "$H" ]; then echo "сторож:       данных нет (chain-health ещё не запускался)"; exit 0; fi
-  ts=$(kv ts); c=$(kv conns); e=$(kv e2e); et=$(kv e2e_ts)
+  ts=$(kv ts); c=$(kv conns); e=$(kv e2e); et=$(kv e2e_ts); l=$(kv load); [ "$(kv e2e_defer)" = 1 ] && e="$e, проверка отложена: идёт передача данных или высокая нагрузка"
   echo "сторож:       проверено $((now - ${ts:-0})) с назад; соединений моста: ${c:-?}; сквозная проверка: ${e:-?} ($((now - ${et:-0})) с назад)"
+  gl=$(kv gov); gl=${gl:-0}
+  if [ "$gl" -gt 0 ] 2>/dev/null; then gtxt="ограничение скорости: уровень $gl (до ${GOV_RATES[$gl]} Мбит/с на поток)"; else gtxt="ограничений нет"; fi
+  echo "регулятор:    $gtxt; ЦПУ ${l:-?}%, свободно ОЗУ $(kv mem) МБ, трафик $(kv rate) КБ/с"
   [ -s "$MET" ] && tail -n 20 "$MET" | awk '{s+=$3;n++;a=$4} END{if(n) printf "нагрузка:      новых соединений в минуту: %.1f (среднее за %d замеров), активных сейчас: %s\n", s/n, n, a}'
   xv=$(mget XRAY_VERSION); pv=$(mget PEER_XRAY_VERSION); ps=$(mget PEER_XRAY_SEEN)
   if [ -n "$xv" ] && [ -n "$pv" ] && [ "$xv" != "$pv" ]; then
@@ -1724,7 +1733,7 @@ exec 9>"${CHAIN_HEALTH_LOCK:-/run/chain-health.lock}"; flock -n 9 || exit 0
 
 # сквозная проверка: 0 — прошла, 1 — не прошла, 2 — нет условий (nginx/3x-ui не работают, нет данных)
 e2e_probe() {
-  local D xray tmp pid port=21483 code ip
+  local D xray tmp pid port=21483 code ip mt=${1:-12}
   D=$(get DOMAIN)
   xray=$(ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | head -n1)
   [ -n "$D" ] && [ -x "$xray" ] || return 2
@@ -1748,9 +1757,9 @@ PY
   "$xray" run -c "$tmp/c.json" >/dev/null 2>&1 </dev/null &
   pid=$!
   sleep 2
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 12 -x "socks5h://127.0.0.1:$port" https://www.google.com/generate_204 2>/dev/null)
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time $mt -x "socks5h://127.0.0.1:$port" https://www.google.com/generate_204 2>/dev/null)
   ip=""
-  [ "$code" = 204 ] || ip=$(curl -4 -s --max-time 12 -x "socks5h://127.0.0.1:$port" https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
+  [ "$code" = 204 ] || ip=$(curl -4 -s --max-time $mt -x "socks5h://127.0.0.1:$port" https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -rf "$tmp"
   [ "$code" = 204 ] || [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
 }
@@ -1799,26 +1808,92 @@ else
 fi
 setst cf "$cf"
 
-# сквозная проверка (не чаще раза в 2 мин и только при подключённом мосте)
+# ── адаптивный регулятор нагрузки ──
+# Мерит нагрузку (ЦПУ, давление ЦПУ, свободная ОЗУ, трафик интерфейса). busy — занято: проверки откладываются; over — перегрузка: скорость потоков ограничивается.
+gov_dev=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+ncpu=$(nproc 2>/dev/null || echo 1)
+l1=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)
+lpct=$(awk -v l="${l1:-0}" -v n="${ncpu:-1}" 'BEGIN{printf "%d", l*100/n}')
+psi=$(awk '/^some/{for(i=1;i<=NF;i++) if($i ~ /^avg10=/){printf "%d", substr($i,7)}}' /proc/pressure/cpu 2>/dev/null); psi=${psi:-0}
+memav=$(awk '/MemAvailable/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null); memav=${memav:-9999}
+rate=0
+if [ -n "$gov_dev" ]; then
+  nb=$(sed -n "s/^ *$gov_dev: *//p" /proc/net/dev 2>/dev/null | awk '{print $1+$9}')
+  nbp=$(gget nb); nbt=$(gget nb_ts)
+  if [[ "$nb" =~ ^[0-9]+$ ]]; then
+    if [[ "$nbp" =~ ^[0-9]+$ ]] && [[ "$nbt" =~ ^[0-9]+$ ]] && [ "$now" -gt "$nbt" ] && [ "$nb" -ge "$nbp" ]; then rate=$(( (nb - nbp) / (now - nbt) / 1024 )); fi
+    gset nb "$nb"; gset nb_ts "$now"
+  fi
+fi
+over=0; busy=0
+if [ "$lpct" -ge 150 ] || [ "$psi" -ge 50 ] || [ "$memav" -lt 100 ]; then over=1; fi
+if [ "$over" = 1 ] || [ "$lpct" -ge 80 ] || [ "$psi" -ge 25 ] || [ "$memav" -lt 200 ] || [ "$rate" -ge 100 ]; then busy=1; fi
+
+# ограничение скорости каждого потока на основном интерфейсе: fq maxrate. Соединения не рвутся: TCP сам подстраивается, давление идёт до отправителя
+gov_apply() {   # gov_apply МБИТ_С (0 — снять)
+  command -v tc >/dev/null 2>&1 && [ -n "$gov_dev" ] || return 0
+  if [ "$1" -eq 0 ]; then
+    if [ -x /usr/local/sbin/rb-net-tune ]; then /usr/local/sbin/rb-net-tune fq >/dev/null 2>&1; else tc qdisc replace dev "$gov_dev" root fq 2>/dev/null; fi
+  elif tc qdisc show dev "$gov_dev" 2>/dev/null | grep -q '^qdisc mq '; then
+    for c in $(tc qdisc show dev "$gov_dev" 2>/dev/null | awk '$4 == "parent" { print $5 }'); do tc qdisc replace dev "$gov_dev" parent "$c" fq maxrate "${1}mbit" 2>/dev/null; done
+  else
+    tc qdisc replace dev "$gov_dev" root fq maxrate "${1}mbit" 2>/dev/null
+  fi
+  return 0
+}
+gl=$(gget lvl); gl=${gl:-0}; gc=$(gget calm); gc=${gc:-0}; gts=$(gget ts); gts=${gts:-0}
+[[ "$gl" =~ ^[0-3]$ ]] || gl=0
+nl=$gl
+if [ "$over" = 1 ]; then
+  gc=0
+  if [ "$gl" -lt 3 ] && [ $((now - gts)) -ge 60 ]; then nl=$((gl + 1)); fi        # ужесточаем не чаще раза в минуту
+elif [ "$lpct" -lt 60 ] && [ "$psi" -lt 15 ] && [ "$memav" -ge 250 ]; then
+  gc=$((gc + 1))
+  if [ "$gl" -gt 0 ] && [ "$gc" -ge 6 ]; then nl=$((gl - 1)); gc=0; fi              # ослабляем на один уровень после ~3 мин спокойствия
+else
+  gc=0
+fi
+gset calm "$gc"
+if [ "$nl" != "$gl" ]; then
+  gov_apply "${GOV_RATES[$nl]}"
+  gset lvl "$nl"; gset ts "$now"; gl=$nl
+  if [ "$nl" -gt 0 ]; then
+    inc --info "нагрузка" "ограничение скорости потоков: уровень $nl (до ${GOV_RATES[$nl]} Мбит/с на поток); ЦПУ ${lpct}%, давление ЦПУ ${psi}, свободно ОЗУ ${memav} МБ; соединения не обрываются"
+  else
+    inc --ok "нагрузка" "нагрузка спала, ограничение скорости снято"
+  fi
+fi
+
+# сквозная проверка (не чаще раза в 2 мин и только при подключённом мосте).
+# Под нагрузкой (идёт передача данных, высокая загрузка или мало ОЗУ) проверка откладывается и сбоем не считается: запрос проверки конкурирует
+# с трафиком и раньше срабатывал ложно, после чего мост перезапускался и обрывал идущие загрузки. Отложение — не дольше 30 минут.
+# Провал проверки повторяется с увеличенным таймаутом, прежде чем считаться сбоем.
 e2e=$(kv e2e); e2e_ts=$(kv e2e_ts); e2e=${e2e:-unknown}; e2e_ts=${e2e_ts:-0}
 [[ "$e2e_ts" =~ ^[0-9]+$ ]] || e2e_ts=0
 ef=$(sv ef); ef=${ef:-0}
+defer=0
 if [ "$conns" -ge 1 ] && { [ "${CHAIN_HEALTH_FORCE_E2E:-0}" = 1 ] || [ $((now - e2e_ts)) -ge 120 ]; }; then
-  rc=0; e2e_probe || rc=$?
-  case $rc in 0) e2e=ok ;; 1) e2e=fail ;; *) e2e=unknown ;; esac
-  e2e_ts=$now
-  if [ "$e2e" = fail ]; then
-    ef=$((ef + 1))
-    # состояние на момент сбоя: по нему потом видно, где порвалось (мост, служба, нагрузка, сеть до BACKEND)
-    fctx="соединений моста: ${conns}; nginx: $(systemctl is-active nginx 2>&1 | head -n1); x-ui: $(systemctl is-active x-ui 2>&1 | head -n1); нагрузка: $(cut -d' ' -f1 /proc/loadavg 2>/dev/null); свободно ОЗУ: $(awk '/MemAvailable/ { printf "%d МБ", $2 / 1024 }' /proc/meminfo 2>/dev/null)"
-    fbip=$(sed -n 's/^BACKEND_IP=//p' /root/.chain-setup.conf 2>/dev/null | head -n1)
-    if [ -n "$fbip" ]; then fping=$(ping -c 2 -W 1 -q "$fbip" 2>/dev/null | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n1); fctx="$fctx; ping BACKEND: потери ${fping:-нет ответа}%"; fi
-    inc "цепочка" "сквозная проверка не прошла" "запрос клиент → nginx → мост → интернет не получил ответа; на момент сбоя — $fctx"
-  elif [ "$e2e" = ok ]; then
-    [ "$ef" -ge 1 ] && inc --ok "цепочка" "сквозная проверка проходит"
-    ef=0
+  if [ "${CHAIN_HEALTH_FORCE_E2E:-0}" != 1 ] && [ "$busy" = 1 ] && [ $((now - e2e_ts)) -lt 1800 ]; then
+    defer=1
+  else
+    rc=0; e2e_probe 15 || rc=$?
+    if [ "$rc" -eq 1 ]; then rc=0; sleep 5; e2e_probe 30 || rc=$?; fi
+    case $rc in 0) e2e=ok ;; 1) e2e=fail ;; *) e2e=unknown ;; esac
+    e2e_ts=$now
+    if [ "$e2e" = fail ]; then
+      ef=$((ef + 1))
+      [ "$ef" -eq 1 ] && setst ef_first "$now"
+      # состояние на момент сбоя: по нему потом видно, где порвалось (мост, служба, нагрузка, сеть до BACKEND)
+      fctx="соединений моста: ${conns}; nginx: $(systemctl is-active nginx 2>&1 | head -n1); x-ui: $(systemctl is-active x-ui 2>&1 | head -n1); нагрузка: $(cut -d' ' -f1 /proc/loadavg 2>/dev/null); ЦПУ ${lpct}%; трафик ${rate} КБ/с; свободно ОЗУ: ${memav} МБ"
+      fbip=$(sed -n 's/^BACKEND_IP=//p' /root/.chain-setup.conf 2>/dev/null | head -n1)
+      if [ -n "$fbip" ]; then fping=$(ping -c 2 -W 1 -q "$fbip" 2>/dev/null | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n1); fctx="$fctx; ping BACKEND: потери ${fping:-нет ответа}%"; fi
+      inc "цепочка" "сквозная проверка не прошла" "запрос клиент → nginx → мост → интернет не получил ответа (две попытки); на момент сбоя — $fctx"
+    elif [ "$e2e" = ok ]; then
+      [ "$ef" -ge 1 ] && inc --ok "цепочка" "сквозная проверка проходит"
+      ef=0
+    fi
+    setst ef "$ef"
   fi
-  setst ef "$ef"
 fi
 
 # нагрузка: новые соединения в минуту (суммарно по nginx, без адресов клиентов)
@@ -1834,12 +1909,24 @@ if [[ "$acc" =~ ^[0-9]+$ ]]; then
   setst acc "$acc"; setst acc_ts "$now"
 fi
 
-# перезапуск моста: нет соединений ~3 мин или две неудачные сквозные проверки подряд
+# перезапуск моста: нет соединений ~3 мин или три неудачные сквозные проверки подряд. Пока идёт передача данных или высокая нагрузка,
+# перезапуск из-за проверки откладывается (до 15 минут с первого сбоя): он обрывает все идущие загрузки. «Нет соединений» откладыванию не подлежит.
 grace=$(sv grace); grace=${grace:-0}; ef=$(sv ef); ef=${ef:-0}
 need=""
 [ "$cf" -ge 6 ] && need="no-bridge"
-[ "$ef" -ge 2 ] && need=${need:-e2e-fail}
-if [ -n "$need" ] && [ "$now" -ge "$grace" ]; then repair "$need"; fi
+[ "$ef" -ge 3 ] && need=${need:-e2e-fail}
+if [ "$need" = e2e-fail ] && [ "$conns" -ge 1 ] && [ "$busy" = 1 ]; then
+  efirst=$(sv ef_first); [[ "$efirst" =~ ^[0-9]+$ ]] || efirst=$now
+  if [ $((now - efirst)) -lt 900 ]; then
+    if [ "$(sv repair_deferred)" != 1 ]; then
+      inc --info "мост" "перезапуск моста отложен: идёт передача данных или высокая нагрузка (ЦПУ ${lpct}%, трафик ${rate} КБ/с); соединения не обрываются, проверка продолжается"
+      setst repair_deferred 1
+    fi
+    need=""
+  fi
+fi
+if [ -z "$need" ] && [ "$ef" -eq 0 ] && [ "$(sv repair_deferred)" = 1 ]; then setst repair_deferred 0; fi
+if [ -n "$need" ] && [ "$now" -ge "$grace" ]; then setst repair_deferred 0; repair "$need"; fi
 
 # версия Xray на RELAY: запоминается в метке установки (и при обновлении через панель 3x-ui — по смене файла)
 xbin=""; for b in /usr/local/x-ui/bin/xray-linux-*; do case "$b" in *.prev) continue ;; esac; xbin=$b; break; done
@@ -1864,7 +1951,7 @@ if [ -x "$xbin" ]; then
 fi
 
 
-printf 'ts=%s\nconns=%s\ne2e=%s\ne2e_ts=%s\n' "$now" "$conns" "$e2e" "$e2e_ts" > "$H.tmp" && mv -f "$H.tmp" "$H"
+printf 'ts=%s\nconns=%s\ne2e=%s\ne2e_ts=%s\ne2e_defer=%s\nbusy=%s\ngov=%s\nload=%s\npsi=%s\nmem=%s\nrate=%s\n' "$now" "$conns" "$e2e" "$e2e_ts" "$defer" "$busy" "$gl" "$lpct" "$psi" "$memav" "$rate" > "$H.tmp" && mv -f "$H.tmp" "$H"
 chmod 644 "$H"
 EOT_H
 chmod +x /usr/local/bin/chain-health
