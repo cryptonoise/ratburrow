@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: подготовка сервера (run_prepare и помощники sshd).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.63"
+RB_PART_VERSION="4.64"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # Убираем противоречащие настройки в drop-in конфигах sshd: Include стоит в начале sshd_config,
@@ -322,13 +322,15 @@ F2BEOF
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 LOG_FILE="/var/log/auto-update.log"
+rc=0
 {
     echo "===== $(date '+%F %T') start ====="
-    apt-get -o DPkg::Lock::Timeout=600 update -qq
-    apt-get -o DPkg::Lock::Timeout=600 upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
-    apt-get autoremove -y
-    echo "===== $(date '+%F %T') done ====="
+    apt-get -o DPkg::Lock::Timeout=600 update -qq || rc=1
+    apt-get -o DPkg::Lock::Timeout=600 upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" || rc=1
+    apt-get autoremove -y || rc=1
+    echo "===== $(date '+%F %T') done rc=$rc ====="
 } >> "$LOG_FILE" 2>&1
+exit $rc
 EOF
   chmod 0755 "$UPDATE_SCRIPT"
   cat > "$PR/etc/cron.d/daily-security-update" << EOF

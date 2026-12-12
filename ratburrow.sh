@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.63"
+RB_VERSION="4.64"
 NAME="RatBurrow"
 
 set -u
@@ -935,6 +935,7 @@ print_service_commands() {
     echo "     chain-site-refresh           обновить страницы «живого» сайта (то же делает таймер раз в 5 минут)"
     echo "     sync-sub-path                прописать пути подписки из 3x-ui в nginx (таймер; вручную — после смены путей в панели)"
     echo "     chain-xray-compare           сравнить версии Xray на RELAY и BACKEND: просит ключ BACKEND, при неудаче подключения предлагает JumpHost"
+    echo "     chain-autoupdate [N]         автообновление системы: работает ли cron, когда был последний запуск, без ли ошибок, последние N строк журнала"
   fi
   if [ "$want" != relay ]; then
     echo "   BACKEND$([ "$want" = both ] && echo ":" || echo " (этот сервер):")"
@@ -942,6 +943,7 @@ print_service_commands() {
     echo "     chain-update-bridge [ВЕРСИЯ|--rollback|--status]   Xray моста: к версии RELAY или к указанной (прежняя сохраняется, при неудаче откат), --rollback — вернуть прежнюю"
     echo "     chain-watchdog --status      состояние сторожа и перезапуски моста (локальные проверки раз в минуту)"
     echo "     chain-incident --show [N]    журнал сбоев /var/log/chain-incidents.log"
+    echo "     chain-autoupdate [N]         автообновление системы: работает ли cron, когда был последний запуск, без ли ошибок, последние N строк журнала"
     echo "     chain-restart-bridge         служебная команда: её вызывает RELAY по своему ключу (перезапуск моста, версия Xray), вручную не нужна"
     echo "     systemctl status chain-bridge, journalctl -u chain-bridge   состояние и журнал моста"
   fi
@@ -2102,7 +2104,7 @@ relay_uninstall() {  # relay_uninstall rm_xui rm_web
   systemctl disable --now chain-site-refresh.timer chain-site-warm.timer sync-sub-path.timer chain-xray-version.timer chain-xray-version.path chain-health.timer chain-certcheck.timer chain-boot-test.timer >/dev/null 2>&1 || true
   rm -rf /var/lib/chain /var/lib/chain-incident
   rm -f /etc/systemd/system/chain-certcheck.service /etc/systemd/system/chain-certcheck.timer /etc/systemd/system/chain-boot-test.service /etc/systemd/system/chain-boot-test.timer \
-    /usr/local/bin/chain-certcheck /usr/local/bin/chain-boot-test /usr/local/bin/chain-failclosed /usr/local/bin/chain-speedtest /usr/local/bin/chain-incident /etc/logrotate.d/chain-incidents \
+    /usr/local/bin/chain-certcheck /usr/local/bin/chain-boot-test /usr/local/bin/chain-failclosed /usr/local/bin/chain-speedtest /usr/local/bin/chain-incident /usr/local/bin/chain-autoupdate /etc/logrotate.d/chain-incidents \
     /etc/nginx/conf.d/chain-status.conf /etc/systemd/journald.conf.d/chain-limits.conf /root/.ssh/chain-restart /root/.ssh/chain-restart.pub
   rm -f /var/log/chain-incidents.log /var/log/chain-incidents.log.*
   rm -f /etc/systemd/system/chain-health.service /etc/systemd/system/chain-health.timer /usr/local/bin/chain-health /run/chain-health.lock

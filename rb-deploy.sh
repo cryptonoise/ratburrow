@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.63"
+RB_PART_VERSION="4.64"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -2392,6 +2392,109 @@ cat > /etc/logrotate.d/chain-incidents <<'EOT'
 }
 EOT
 [ -e /var/log/chain-incidents.log ] || { : > /var/log/chain-incidents.log; chmod 600 /var/log/chain-incidents.log; }
+cat > /usr/local/bin/chain-autoupdate <<'EOT_AU'
+#!/bin/bash
+# chain-autoupdate — проверка автообновлений системы на этом сервере.
+#   chain-autoupdate [N]   статус и последние N строк журнала (по умолчанию 15)
+# Код возврата: 0 — всё в порядке, 1 — есть замечания, 2 — автообновление не работает.
+LOG=${AUTOUPDATE_LOG:-/var/log/auto-update.log}
+CRONF=${AUTOUPDATE_CRON:-/etc/cron.d/daily-security-update}
+SCR=${AUTOUPDATE_SCRIPT:-/usr/local/sbin/daily-security-update.sh}
+N=${1:-15}; [[ $N =~ ^[0-9]+$ ]] || N=15
+if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; E=$'\e[31m'; B=$'\e[1m'; X=$'\e[0m'; else G=; Y=; E=; B=; X=; fi
+bad=0; warn=0
+good() { printf '  %s✔%s %s\n' "$G" "$X" "$*"; }
+wrn()  { printf '  %s⚠%s %s\n' "$Y" "$X" "$*"; warn=1; }
+err()  { printf '  %s✘%s %s\n' "$E" "$X" "$*"; bad=1; }
+note() { printf '  · %s\n' "$*"; }
+echo "${B}Автообновление системы${X}"
+# 1. расписание cron
+sched=""
+if [ -f "$CRONF" ]; then
+  sched=$(awk '/^[0-9*]/ && /daily-security-update/ { if ($1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3=="*" && $4=="*" && $5=="*") printf "ежедневно в %02d:%02d", $2, $1; else print $1" "$2" "$3" "$4" "$5; exit }' "$CRONF")
+fi
+if [ -n "$sched" ]; then good "задание cron: $sched"; else err "задания cron нет ($CRONF): автообновление не запускается"; fi
+if systemctl is-active --quiet cron 2>/dev/null || systemctl is-active --quiet crond 2>/dev/null; then good "служба cron запущена"; else err "служба cron не запущена: задания не выполняются (systemctl enable --now cron)"; fi
+if [ -x "$SCR" ]; then good "скрипт обновления на месте: $SCR"; else err "нет исполняемого скрипта $SCR"; fi
+# 2. последний запуск
+now=$(date +%s); lastrun=0
+if [ ! -s "$LOG" ]; then
+  wrn "журнал $LOG пуст или отсутствует: запусков ещё не было"
+else
+  sl=$(grep -n ' start =====$' "$LOG" | tail -n1 | cut -d: -f1)
+  if [ -z "$sl" ]; then
+    wrn "в журнале нет отметок запуска"
+  else
+    block=$(tail -n +"$sl" "$LOG")
+    st=$(head -n1 <<<"$block" | sed -E 's/^===== ([0-9-]+ [0-9:]+) start.*/\1/')
+    se=$(date -d "$st" +%s 2>/dev/null || echo 0); lastrun=$se
+    dl=$(grep -E '^===== .* done' <<<"$block" | tail -n1)
+    if [ -z "$dl" ]; then
+      if pgrep -f daily-security-update.sh >/dev/null 2>&1; then
+        good "обновление выполняется сейчас (запущено $st)"
+      else
+        err "запуск от $st не завершён (прерван?): см. журнал ниже"
+      fi
+    else
+      dt=$(sed -E 's/^===== ([0-9-]+ [0-9:]+) done.*/\1/' <<<"$dl")
+      rc=$(sed -nE 's/.* done rc=([0-9]+).*/\1/p' <<<"$dl")
+      errs=$(grep -ciE '^E: |^Err:|dpkg: error|could not get lock|unable to lock|returned an error' <<<"$block")
+      if [ -n "$rc" ] && [ "$rc" != 0 ]; then
+        err "последний запуск $st → $dt завершился с ошибкой (код $rc)"
+      elif [ "${errs:-0}" -gt 0 ]; then
+        err "последний запуск $st → $dt: в журнале ошибок apt — $errs"
+        grep -iE '^E: |^Err:|dpkg: error|could not get lock|unable to lock|returned an error' <<<"$block" | head -n3 | sed 's/^/      /'
+      else
+        good "последний запуск $st → $dt: без ошибок"
+      fi
+    fi
+    # свежесть: расписание суточное, допускаем 26 часов
+    age=$(( now - se ))
+    cm=$(stat -c %Y "$CRONF" 2>/dev/null || echo 0)
+    if [ "$se" -gt 0 ] && [ "$age" -gt 93600 ]; then
+      cj=$(journalctl -u cron --since "-3 days" --no-pager -q 2>/dev/null | grep -c daily-security-update)
+      if [ "$cm" -gt "$se" ] && [ $(( now - cm )) -lt 93600 ]; then
+        wrn "задание создано недавно: первого запуска по расписанию ещё не было"
+      else
+        err "с последнего запуска прошло $(( age / 3600 )) ч (ожидается раз в сутки); cron за 3 суток запускал задание раз: ${cj:-0}"
+      fi
+    elif [ "$se" -gt 0 ]; then
+      good "расписание выдерживается: с последнего запуска $(( age / 3600 )) ч"
+    fi
+  fi
+fi
+# 3. что осталось
+if [ -f /var/run/reboot-required ]; then wrn "нужна перезагрузка (обновлено ядро или системные библиотеки)"; else good "перезагрузка не требуется"; fi
+pend=$(apt-get -s upgrade 2>/dev/null | grep -c '^Inst ')
+note "пакетов ждёт обновления (по локальному списку): ${pend:-0}"
+echo
+echo "${B}Последние строки журнала $LOG:${X}"
+if [ -s "$LOG" ]; then tail -n "$N" "$LOG" | sed 's/^/  /'; else echo "  записей нет"; fi
+echo
+if [ $bad -eq 1 ]; then echo "  ${E}${B}Итог: автообновление работает неправильно${X}"; exit 2
+elif [ $warn -eq 1 ]; then echo "  ${Y}${B}Итог: есть замечания${X}"; exit 1
+else echo "  ${G}${B}Итог: всё в порядке${X}"; exit 0; fi
+EOT_AU
+chmod +x /usr/local/bin/chain-autoupdate
+# старый скрипт ежедневного обновления не записывал код завершения: обновляем (только если он есть и без «rc=»)
+if [ -f /usr/local/sbin/daily-security-update.sh ] && ! grep -q 'rc=' /usr/local/sbin/daily-security-update.sh; then
+cat > /usr/local/sbin/daily-security-update.sh <<'EOT_DU'
+#!/bin/bash
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+LOG_FILE="/var/log/auto-update.log"
+rc=0
+{
+    echo "===== $(date '+%F %T') start ====="
+    apt-get -o DPkg::Lock::Timeout=600 update -qq || rc=1
+    apt-get -o DPkg::Lock::Timeout=600 upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" || rc=1
+    apt-get autoremove -y || rc=1
+    echo "===== $(date '+%F %T') done rc=$rc ====="
+} >> "$LOG_FILE" 2>&1
+exit $rc
+EOT_DU
+chmod 0755 /usr/local/sbin/daily-security-update.sh
+fi
 __CHAIN_EOF_INCIDENT_INSTALL_SH__
 
   cat > "$D/bridge-tools.sh" <<'__CHAIN_EOF_BRIDGE_TOOLS_SH__'
@@ -2969,7 +3072,7 @@ rm -f /etc/sysctl.d/99-relay-network-tuning.conf /etc/modules-load.d/relay-bbr.c
 systemctl disable --now rb-net-tune.service >/dev/null 2>&1 || true
 rm -f /etc/systemd/system/rb-net-tune.service /usr/local/sbin/rb-net-tune
 systemctl daemon-reload
-rm -f /usr/local/bin/chain-restart-bridge /usr/local/bin/chain-incident /etc/logrotate.d/chain-incidents /etc/systemd/journald.conf.d/chain-limits.conf
+rm -f /usr/local/bin/chain-restart-bridge /usr/local/bin/chain-incident /usr/local/bin/chain-autoupdate /etc/logrotate.d/chain-incidents /etc/systemd/journald.conf.d/chain-limits.conf
 rm -rf /var/lib/chain-incident
 rm -f /var/log/chain-incidents.log /var/log/chain-incidents.log.*
 [ -f /root/.ssh/authorized_keys ] && sed -i '/ chain-restart@/d' /root/.ssh/authorized_keys
