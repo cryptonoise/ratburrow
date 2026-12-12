@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.60"
+RB_PART_VERSION="4.61"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -371,10 +371,6 @@ EOF
   cat > "$D/nginx-temp.sh" <<'EOF'
 set -e
 DOMAIN="$1"
-XUI_PATH="${2:-}"
-XUI_PATH="${XUI_PATH#/}"
-XUI_PATH="${XUI_PATH%/}"
-[ -n "$XUI_PATH" ] || { echo "WebBasePath пустой" >&2; exit 1; }
 mkdir -p /var/www/certbot
 # стандартная страница «Welcome to nginx» выдаёт сервер при обращении по IP и ломает маскировку — убираем
 rm -f /etc/nginx/sites-enabled/default
@@ -382,7 +378,6 @@ V6=""
 if [ -e /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" = 0 ]; then V6=1; fi
 L6_80=""
 [ -n "$V6" ] && L6_80="listen [::]:80;"
-rm -f /etc/nginx/sites-enabled/apex.conf /etc/nginx/sites-available/apex.conf   # прежнее имя конфига
 cat > /etc/nginx/sites-available/xpn.conf <<EOT
 server {
     listen 80;
@@ -401,23 +396,10 @@ server {
     # Временный HTTP-конфиг уже публикует Honeypot на корне домена.
     root /var/www/honeypot/$DOMAIN;
     index index.html;
-    location = /$XUI_PATH { return 301 /$XUI_PATH/; }
-    location ^~ /$XUI_PATH/ {
-        proxy_pass http://127.0.0.1:999;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-    }
     location ~ /\.(?!well-known) { return 404; }
     location / { try_files \$uri \$uri/ =404; }
 }
 EOT
-# панель скрыта: убираем её location из временного конфига (диапазон от location = /<путь> до закрывающей скобки)
-if [ "${3:-0}" = 1 ]; then
-  sed -i "/location = \/$XUI_PATH /,/^    }\$/d" /etc/nginx/sites-available/xpn.conf
-fi
 ln -sf /etc/nginx/sites-available/xpn.conf /etc/nginx/sites-enabled/xpn.conf
 nginx -t
 systemctl enable --now nginx
@@ -484,15 +466,15 @@ EOF
 
   # RELAY и BACKEND: ограничения памяти для VPS с 1 ГБ ОЗУ. Скрипт ставит инструмент /usr/local/sbin/chain-memory (apply | activate | remove | status)
   # и вызывает его с переданными аргументами. Инструмент: сжатый своп в ОЗУ (zram) или файл подкачки, потолок TCP-памяти и размеров сокетных буферов,
-  # лимиты памяти для x-ui, Xray и моста (GOMEMLIMIT, MemoryHigh/MemoryMax), earlyoom (завершает самый тяжёлый процесс до того, как сервер «зависнет»).
+  # защита x-ui, Xray и моста от OOM (OOMScoreAdjust, автоперезапуск).
   cat > "$D/mem-tune.sh" <<'EOF'
 set -u
 install -d /usr/local/sbin
 cat > /usr/local/sbin/chain-memory <<'EOT'
 #!/bin/bash
 # chain-memory: ограничения памяти для VPS с малым ОЗУ (RELAY и BACKEND)
-#   apply     записать настройки: sysctl, zram/своп, защита служб от OOM, снятие лимитов 4.16 (службы не перезапускаются)
-#   activate  перезапустить x-ui / chain-bridge, если в запущенном процессе остались лимиты прежних версий (GOMEMLIMIT); очистить дисковый своп
+#   apply     записать настройки: sysctl, zram/своп, защита служб от OOM (службы не перезапускаются)
+#   activate  вернуть страницы из дискового свопа в ОЗУ, если памяти заведомо хватает
 #   diag      собрать данные о памяти (для разбора, кто её занимает)
 #   remove    убрать всё, что поставил apply
 #   status    показать текущее состояние
@@ -500,7 +482,6 @@ exec </dev/null
 set -u
 CONF=/etc/sysctl.d/99-zz-chain-memory.conf
 SWAPFILE=/swapfile-chain
-EARLYOOM_MARK=/var/lib/chain-memory.earlyoom
 UNITS="x-ui chain-bridge"
 MEM_MB=$(awk '/^MemTotal:/ { printf "%d", $2 / 1024 }' /proc/meminfo)
 
@@ -659,47 +640,7 @@ EOD
     echo "защита: $u (OOMScoreAdjust -500, автоперезапуск)"
   done
   systemctl daemon-reload
-  # лимиты, заданные версией 4.16, снимаются и у работающих служб
-  for u in $UNITS; do
-    unit_exists "$u" && systemctl is-active --quiet "$u" && systemctl set-property --runtime "$u" MemoryMax=infinity MemoryHigh=infinity >/dev/null 2>&1
-  done
   return 0
-}
-
-# chain-memguard (версии 4.18–4.20) в коде больше нет, но на уже настроенных серверах служба осталась и опрашивает систему впустую: убираем
-remove_legacy_memguard() {
-  local f found=0
-  for f in /etc/systemd/system/chain-memguard* /usr/local/bin/chain-memguard* /usr/local/sbin/chain-memguard* /etc/default/chain-memguard* /etc/chain-memguard*; do
-    [ -e "$f" ] && found=1
-  done
-  systemctl list-unit-files 2>/dev/null | grep -q '^chain-memguard' && found=1
-  [ $found -eq 1 ] || return 0
-  systemctl disable --now chain-memguard.service chain-memguard.timer >/dev/null 2>&1 || true
-  pkill -f chain-memguard 2>/dev/null || true
-  rm -f /etc/systemd/system/chain-memguard* /usr/local/bin/chain-memguard* /usr/local/sbin/chain-memguard* /etc/default/chain-memguard* /etc/chain-memguard*
-  rm -f /etc/systemd/system/multi-user.target.wants/chain-memguard* /etc/systemd/system/timers.target.wants/chain-memguard*
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  echo "chain-memguard: удалён"
-}
-
-# earlyoom (версия 4.16) убивал самый тяжёлый процесс, то есть xray: убираем
-remove_earlyoom() {
-  rm -f /etc/systemd/system/earlyoom.service.d/chain.conf
-  rmdir /etc/systemd/system/earlyoom.service.d 2>/dev/null || true
-  if [ -f "$EARLYOOM_MARK" ]; then
-    systemctl disable --now earlyoom >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y earlyoom >/dev/null 2>&1 || true
-    rm -f "$EARLYOOM_MARK"
-    echo "earlyoom: удалён"
-  elif command -v earlyoom >/dev/null 2>&1; then
-    systemctl daemon-reload; systemctl restart earlyoom >/dev/null 2>&1 || true
-  fi
-}
-
-stale_limit() {  # в окружении запущенной службы остался GOMEMLIMIT от версии 4.16?
-  local pid
-  pid=$(systemctl show -p MainPID --value "$1" 2>/dev/null)
-  [ -n "$pid" ] && [ "$pid" != 0 ] && tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -q '^GOMEMLIMIT='
 }
 
 # страницы из дискового свопа возвращаются в ОЗУ, только если памяти заведомо хватает (иначе swapoff сам вызвал бы нехватку памяти)
@@ -723,15 +664,6 @@ reclaim_swap() {
 }
 
 do_activate() {
-  local u i
-  for u in $UNITS; do
-    unit_exists "$u" && [ -f "/etc/systemd/system/$u.service.d/chain-memory.conf" ] || continue
-    systemctl is-active --quiet "$u" || continue
-    stale_limit "$u" || continue
-    systemctl restart "$u"
-    for i in $(seq 1 20); do systemctl is-active --quiet "$u" && break; sleep 2; done
-    systemctl is-active --quiet "$u" && echo "перезапущен: $u (старые лимиты памяти сняты)" || echo "ВНИМАНИЕ: $u не запустился после перезапуска" >&2
-  done
   reclaim_swap
 }
 
@@ -742,21 +674,13 @@ do_remove() {
     rmdir "/etc/systemd/system/$u.service.d" 2>/dev/null || true
   done
   if [ -f /var/lib/chain-memory.multipathd ]; then systemctl enable --now multipathd.socket multipathd.service >/dev/null 2>&1 || true; rm -f /var/lib/chain-memory.multipathd; fi
-  rm -f "$CONF" /etc/systemd/system/earlyoom.service.d/chain.conf
-  rmdir /etc/systemd/system/earlyoom.service.d 2>/dev/null || true
+  rm -f "$CONF"
   systemctl disable --now chain-zram.service >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/chain-zram.service /usr/local/sbin/chain-zram
   if [ -e "$SWAPFILE" ]; then
     swapoff "$SWAPFILE" 2>/dev/null || true
     sed -i "\|^$SWAPFILE |d" /etc/fstab
     rm -f "$SWAPFILE"
-  fi
-  if [ -f "$EARLYOOM_MARK" ]; then
-    systemctl disable --now earlyoom >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y earlyoom >/dev/null 2>&1 || true
-    rm -f "$EARLYOOM_MARK"
-  else
-    systemctl restart earlyoom >/dev/null 2>&1 || true
   fi
   systemctl daemon-reload
   sysctl --system >/dev/null 2>&1 || true
@@ -780,10 +704,6 @@ do_status() {
   echo "ОЗУ: ${MEM_MB} МБ"; free -m | sed -n '1,3p'
   echo "своп:"; swapon --show 2>/dev/null | sed 's/^/  /'
   sysctl net.core.rmem_max net.ipv4.tcp_mem vm.swappiness 2>/dev/null | sed 's/^/  /'
-  local u
-  for u in $UNITS; do
-    unit_exists "$u" && echo "$u: $(stale_limit "$u" && echo "работает со старым GOMEMLIMIT (нужно: chain-memory activate)" || echo "ок")"
-  done
   if [ -r /sys/fs/cgroup/system.slice/x-ui.service/memory.current ]; then
   echo "cgroup x-ui: $(cat /sys/fs/cgroup/system.slice/x-ui.service/memory.current 2>/dev/null) байт, max=$(cat /sys/fs/cgroup/system.slice/x-ui.service/memory.max 2>/dev/null)"
   fi
@@ -792,7 +712,7 @@ do_status() {
 [ "$#" -gt 0 ] || set -- status
 for a in "$@"; do
   case "$a" in
-    apply)    setup_swap; trim_services; write_sysctl; write_limits; remove_earlyoom; remove_legacy_memguard ;;
+    apply)    setup_swap; trim_services; write_sysctl; write_limits ;;
     activate) do_activate ;;
     remove)   do_remove ;;
     status)   do_status ;;
@@ -1233,9 +1153,7 @@ EOF
   cat > "$D/nginx-final.py" <<'PYEOF'
 import os, re, subprocess, sys
 
-domain, xui_path, upath, tpath, uport, tport, backend = sys.argv[1:8]
-xui_path = xui_path.strip("/")
-hide_panel = len(sys.argv) > 8 and sys.argv[8] == "1"   # 1 — панель не публикуется через nginx (только SSH-туннель)
+domain, upath, tpath, uport, tport, backend = sys.argv[1:7]
 v6 = os.path.exists("/proc/net/if_inet6") and open("/proc/sys/net/ipv6/conf/all/disable_ipv6").read().strip() == "0"
 ver = subprocess.run(["nginx", "-v"], capture_output=True, text=True).stderr
 m = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", ver)
@@ -1259,15 +1177,11 @@ open("/etc/nginx/snippets/chain-headers.conf", "w").write(
     'add_header X-Content-Type-Options "nosniff" always;\n'
     'add_header X-Frame-Options "SAMEORIGIN" always;\n'
     'add_header Referrer-Policy "strict-origin-when-cross-origin" always;\n'
-    'add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;\n'
-    'add_header X-Request-ID $request_id always;\n')
-import subprocess, re as _re
-_v = subprocess.run(["nginx", "-v"], capture_output=True, text=True).stderr
-_m = _re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", _v)
+    'add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;\n')
 CIPHER_LINE = ("# TLS 1.3: AES-128-GCM первым (как у большинства сайтов для Chrome; дешевле по процессору)\n"
-               "ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256;\n") if _m and tuple(map(int, _m.groups())) >= (1, 19, 4) else ""
+               "ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256;\n") if m and tuple(int(x) for x in m.groups()) >= (1, 19, 4) else ""
 open("/etc/nginx/conf.d/chain-limit.conf", "w").write(
-    "limit_req_zone $binary_remote_addr zone=chain_site:10m rate=10r/s;\nlimit_req_status 429;\n"
+    "limit_req_zone $binary_remote_addr zone=chain_site:10m rate=10r/s;\nlimit_req_status 503;\n"
     "# Пропускная способность XHTTP (stream-up) через HTTP/2.\n"
     "# окно приёма на поток (по умолчанию 64k): скорость одного потока вверх ≈ окно / RTT: при 60 мс 64k даёт около 1 МБ/с, 1m около 16 МБ/с, 2m около 32 МБ/с (4m расходовали память nginx: фрагментация heap; с MALLOC_* в юните 2m безопасно)\n"
     "http2_body_preread_size 2m;\n"
@@ -1359,18 +1273,6 @@ server {
         try_files /xray-version =404;
     }
 
-    # Панель 3x-ui по отдельному пути
-    location = /@@XUI@@ { return 301 /@@XUI@@/; }
-    location ^~ /@@XUI@@/ {
-        limit_req zone=chain_site burst=60 nodelay;
-        proxy_pass http://127.0.0.1:999;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-    }
-
     # «Живой» сайт: эндпоинты (случайный набор, выбран при установке)
 @@ENDPOINTS@@
     location ^~ /api/ {
@@ -1383,13 +1285,13 @@ server {
 
     location ~ /\.(?!well-known) { return 404; }
     location / {
-        limit_req zone=chain_site burst=30 nodelay;
+        limit_req zone=chain_site burst=100 nodelay;
         try_files $uri $uri/ =404;
     }
 }
 """
 import json
-vpath = sys.argv[9] if len(sys.argv) > 9 else "x"
+vpath = sys.argv[7] if len(sys.argv) > 7 else "x"
 CT = {
     "health_json": "application/json",
     "status_json": "application/json",
@@ -1419,16 +1321,9 @@ for e in eps:
                       "        try_files /.ep/%s =404;\n    }\n" % (q, CT[e["kind"]], e["id"]))
 conf = (tpl.replace("@@ENDPOINTS@@", "".join(blocks)).replace("@@VPATH@@", vpath).replace("@@LISTEN80@@", listen_80).replace("@@LISTENSSL@@", listen_ssl)
         .replace("@@DOMAIN@@", domain).replace("@@UPATH@@", upath).replace("@@TPATH@@", tpath)
-        .replace("@@UPORT@@", uport).replace("@@TPORT@@", tport).replace("@@XUI@@", xui_path))
-if hide_panel:
-    conf = re.sub(r"    # Панель 3x-ui по отдельному пути\n.*?(?=    # «Живой» сайт)", "", conf, flags=re.S)
-    assert "proxy_pass http://127.0.0.1:999;" not in conf, "панель не удалена из конфига nginx"
+        .replace("@@UPORT@@", uport).replace("@@TPORT@@", tport))
+assert "proxy_pass http://127.0.0.1:999;" not in conf, "панель не должна публиковаться через nginx"
 open("/etc/nginx/sites-available/xpn.conf", "w").write(conf)
-for old in ("/etc/nginx/sites-enabled/apex.conf", "/etc/nginx/sites-available/apex.conf"):   # прежнее имя конфига
-    try:
-        os.remove(old)
-    except OSError:
-        pass
 if not os.path.islink("/etc/nginx/sites-enabled/xpn.conf"):
     try:
         os.symlink("/etc/nginx/sites-available/xpn.conf", "/etc/nginx/sites-enabled/xpn.conf")
@@ -1502,10 +1397,8 @@ else:
 sniff = json.dumps({"enabled": False, "destOverride": ["http", "tls"], "metadataOnly": False, "routeOnly": False})
 alnum = string.ascii_lowercase + string.digits
 existing = {i.get("remark"): i for i in (api("/panel/api/inbounds/list").get("obj") or [])}
-# инбаунды прежней установки (с другими именами) находим по порту и переиспользуем как есть
-by_port = {i.get("port"): i for i in (api("/panel/api/inbounds/list").get("obj") or [])}
-users_inb = existing.get("VPN") or by_port.get(uport)
-tunnel_inb = existing.get("TUNNEL") or by_port.get(tport)
+users_inb = existing.get("VPN")
+tunnel_inb = existing.get("TUNNEL")
 
 
 def first_client(inb):
@@ -2510,6 +2403,10 @@ PY
 }
 old=$(setip "$NEW") || { echo "не удалось изменить конфиг моста"; exit 1; }
 echo "RELAY: $old -> $NEW"
+# SSH на BACKEND разрешён только с адреса RELAY: новому адресу правило добавляется заранее, прежнему удаляется после успешной смены
+ssh_ports() { sshd -T 2>/dev/null | awk '/^port / { print $2 }' | sort -un; }
+fw_active() { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; }
+if fw_active; then for p in $(ssh_ports); do ufw allow from "$NEW" to any port "$p" proto tcp >/dev/null 2>&1 || true; done; fi
 sed -i "s/^RELAY_IP=.*/RELAY_IP=$NEW/" "$SC" 2>/dev/null || true
 systemctl restart chain-bridge
 ok=0
@@ -2517,7 +2414,11 @@ for _ in $(seq 1 40); do
   sleep 1
   if systemctl is-active --quiet chain-bridge && ss -tnH state established "( dst $NEW and dport = :443 )" 2>/dev/null | grep -q .; then ok=1; break; fi
 done
-if [ "$ok" -eq 1 ]; then echo "готово: мост подключён к $NEW"; exit 0; fi
+if [ "$ok" -eq 1 ]; then
+  if fw_active && [ "$old" != "$NEW" ]; then for p in $(ssh_ports); do ufw --force delete allow from "$old" to any port "$p" proto tcp >/dev/null 2>&1 || true; done; fi
+  echo "готово: мост подключён к $NEW"; exit 0
+fi
+if fw_active && [ "$old" != "$NEW" ]; then for p in $(ssh_ports); do ufw --force delete allow from "$NEW" to any port "$p" proto tcp >/dev/null 2>&1 || true; done; fi
 setip "$old" >/dev/null
 sed -i "s/^RELAY_IP=.*/RELAY_IP=$old/" "$SC" 2>/dev/null || true
 systemctl restart chain-bridge
@@ -2957,297 +2858,8 @@ echo "  Привести BACKEND к версии RELAY: на BACKEND выпол�
 exit 3
 __CHAIN_EOF_XRAY_COMPARE__
 
-  cat > "$D/speedtest.py" <<'__CHAIN_EOF_SPEEDTEST_PY__'
-#!/usr/bin/env python3
-# chain-speedtest — скорость цепочки, измеренная на RELAY (без вашей линии до RELAY): клиент на RELAY → nginx → туннель → BACKEND → интернет.
-# Измеряется скорость «вниз» и «вверх» для двух профилей, чтобы было видно, что даёт режим инбаунда:
-#   прежний — packet-up с значениями Xray по умолчанию (POST 1 МБ, пауза 30 мс);
-#   текущий — режим из инбаунда пользователей (stream-up), то есть то, что клиенты получают с подпиской.
-# Использование: chain-speedtest [--size МБ] [--quick] [--check]
-#   --size N   объём передачи в каждую сторону (по умолчанию 40 МБ);  --quick — 15 МБ
-#   --check    быстрая проверка для автоматики: передача 6 МБ в обе стороны с текущим профилем; код возврата 0 — работает, 1 — нет
-# Меняются только временные процессы: рабочие настройки и клиенты не затрагиваются.
-import json, os, re, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time
-
-ARGS = sys.argv[1:]
-CHECK = "--check" in ARGS
-QUICK = "--quick" in ARGS
-SIZE_MB = 6 if CHECK else (15 if QUICK else 40)
-if "--size" in ARGS:
-    try:
-        SIZE_MB = max(2, int(ARGS[ARGS.index("--size") + 1]))
-    except (ValueError, IndexError):
-        print("использование: chain-speedtest [--size МБ] [--quick] [--check]"); sys.exit(2)
-CONF = os.environ.get("CHAIN_SETUP_CONF", "/root/.chain-setup.conf")
-DB = os.environ.get("CHAIN_XUI_DB", "/etc/x-ui/x-ui.db")
-ADDR = os.environ.get("CHAIN_SPEED_ADDR", "127.0.0.1")
-PORT = int(os.environ.get("CHAIN_SPEED_PORT", "443"))
-PIN = os.environ.get("CHAIN_SPEED_PIN", "")                     # только для тестового стенда
-DOWN = os.environ.get("CHAIN_SPEED_DOWN_URL", "https://speed.cloudflare.com/__down?bytes={bytes}")
-UP = os.environ.get("CHAIN_SPEED_UP_URL", "https://speed.cloudflare.com/__up")
-SKIP_BRIDGE = os.environ.get("CHAIN_SPEED_SKIP_BRIDGE_CHECK") == "1"
-KEY = os.environ.get("CHAIN_RESTART_KEY", "/root/.ssh/chain-restart")
-SOCKS = 21486
-OLD = {"scMaxEachPostBytes": "1000000", "scMinPostsIntervalMs": "30"}
-
-
-def conf(k):
-    try:
-        for line in open(CONF, encoding="utf-8"):
-            if line.startswith(k + "="):
-                return line.split("=", 1)[1].strip()
-    except OSError:
-        pass
-    return ""
-
-
-def xray_bin():
-    b = os.environ.get("CHAIN_XRAY_BIN")
-    if b:
-        return b
-    import glob
-    for p in sorted(glob.glob("/usr/local/x-ui/bin/xray-linux-*")):
-        if not p.endswith(".prev"):
-            return p
-    return ""
-
-
-def cpu_sample():
-    with open("/proc/stat") as f:
-        v = [int(x) for x in f.readline().split()[1:8]]
-    return sum(v) - v[3] - v[4], sum(v)
-
-
-def cpu_pct(a, b):
-    return 100.0 * (b[0] - a[0]) / max(1, b[1] - a[1])
-
-
-def backend_cpu(out, key):
-    """Загрузка процессора BACKEND за время передачи: команда «cpu» ограниченного ключа (если компоненты BACKEND обновлены)."""
-    ip, port = conf("BACKEND_IP"), conf("BACKEND_PORT") or "22"
-    if not ip or not os.access(KEY, os.R_OK):
-        return
-    try:
-        r = subprocess.run(["ssh", "-i", KEY, "-p", port, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
-                            "-o", "ConnectTimeout=8", "root@" + ip, "cpu"], capture_output=True, text=True, timeout=20)
-        m = re.search(r"cpu=(\d+)", r.stdout)
-        if m:
-            out[key] = int(m.group(1))
-    except Exception:
-        pass
-
-
-def bridge_conns():
-    r = subprocess.run('ss -tnH state established "( sport = :21444 )" 2>/dev/null | wc -l', shell=True, capture_output=True, text=True)
-    return int((r.stdout or "0").strip() or 0)
-
-
-def client_cfg(xh, uid, domain):
-    tls = {"serverName": domain, "fingerprint": "chrome", "alpn": ["h2"]}
-    if PIN:
-        tls["pinnedPeerCertSha256"] = PIN
-    return {"log": {"loglevel": "none"},
-            "inbounds": [{"listen": "127.0.0.1", "port": SOCKS, "protocol": "socks", "settings": {"udp": False}}],
-            "outbounds": [{"protocol": "vless", "settings": {"address": ADDR, "port": PORT, "id": uid, "encryption": "none"},
-                           "streamSettings": {"network": "xhttp", "security": "tls", "tlsSettings": tls, "xhttpSettings": xh}}]}
-
-
-def curl(args, timeout):
-    r = subprocess.run(["curl", "-s", "-o", "/dev/null", "--max-time", str(timeout), "--socks5-hostname", "127.0.0.1:%d" % SOCKS,
-                        "-w", "%{speed_download} %{speed_upload} %{http_code} %{size_download} %{size_upload}"] + args, capture_output=True, text=True)
-    f = (r.stdout.strip().split() + ["0"] * 5)[:5]
-    return float(f[0]), float(f[1]), f[2], int(float(f[3])), int(float(f[4]))
-
-
-def measure(name, xh, uid, domain, xb, tmp, backend=True):
-    """Возвращает словарь с результатами одного профиля."""
-    cfgp = os.path.join(tmp, "c.json")
-    json.dump(client_cfg(xh, uid, domain), open(cfgp, "w"))
-    t = subprocess.run([xb, "run", "-test", "-c", cfgp], capture_output=True, text=True)
-    if t.returncode != 0:
-        return {"name": name, "err": "Xray не принял тестовую конфигурацию: " + ((t.stdout + t.stderr).strip().splitlines() or ["?"])[-1][:120]}
-    p = subprocess.Popen([xb, "run", "-c", cfgp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    res = {"name": name}
-    try:
-        for _ in range(40):
-            try:
-                socket.create_connection(("127.0.0.1", SOCKS), timeout=0.3).close()
-                break
-            except OSError:
-                time.sleep(0.15)
-        else:
-            res["err"] = "тестовый клиент не запустился"
-            return res
-        n = SIZE_MB * 1000000
-        tmo = max(40, SIZE_MB * 4)
-        bk = {}
-        # скачивание
-        c0 = cpu_sample(); th = threading.Thread(target=backend_cpu, args=(bk, "down")) if backend else None
-        if th: th.start()
-        sd, _, code, got, _ = curl([DOWN.format(bytes=n)], tmo)
-        c1 = cpu_sample()
-        if th: th.join()
-        res.update(down=sd * 8 / 1e6, down_code=code, down_got=got, cpu_relay_down=cpu_pct(c0, c1))
-        # отдача
-        fp = os.path.join(tmp, "up.bin")
-        with open(fp, "wb") as f:
-            for _ in range(SIZE_MB):
-                f.write(os.urandom(1000000))
-        c0 = cpu_sample(); th = threading.Thread(target=backend_cpu, args=(bk, "up")) if backend else None
-        if th: th.start()
-        _, su, code, _, sent = curl(["-X", "POST", "--data-binary", "@" + fp, UP], tmo)
-        c1 = cpu_sample()
-        if th: th.join()
-        os.unlink(fp)
-        res.update(up=su * 8 / 1e6, up_code=code, up_sent=sent, cpu_relay_up=cpu_pct(c0, c1), cpu_backend_down=bk.get("down"), cpu_backend_up=bk.get("up"))
-    finally:
-        p.send_signal(signal.SIGTERM)
-        try:
-            p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            p.kill()
-    return res
-
-
-def main():
-    domain = conf("DOMAIN")
-    xb = xray_bin()
-    if not domain or not xb or not os.access(xb, os.X_OK):
-        print("нет данных установки или Xray из 3x-ui: запускать на RELAY, настроенном этим скриптом"); return 2
-    try:
-        db = sqlite3.connect(DB, timeout=10)
-        st, se = db.execute("select stream_settings, settings from inbounds where port = 21443 limit 1").fetchone()
-        xh = json.loads(st)["xhttpSettings"]
-        uid = json.loads(se)["clients"][0]["id"]
-    except Exception as e:
-        print("не удалось прочитать инбаунд пользователей из базы 3x-ui: %s" % e); return 2
-    if not SKIP_BRIDGE and bridge_conns() < 1:
-        print("мост не подключён: измерять нечего (chain-status, journalctl -u chain-bridge на BACKEND)"); return 1
-    tuned = xh.get("mode") != "packet-up" or any(str(xh.get(k, OLD[k])) != OLD[k] for k in OLD)
-    with tempfile.TemporaryDirectory() as tmp:
-        if CHECK:
-            # коды возврата: 0 — текущий профиль работает; 1 — прежний работает, а текущий нет (настройку надо откатить);
-            # 3 — не прошёл ни один профиль (тестовый сервер недоступен, проверить нельзя)
-            good = lambda r: not r.get("err") and r.get("down_code") == "200" and r.get("up_code") == "200" and r.get("down", 0) > 0 and r.get("up", 0) > 0
-            cur = measure("текущий", xh, uid, domain, xb, tmp, backend=False)
-            if good(cur):
-                print("проверка скорости: вниз %.0f, вверх %.0f Мбит/с" % (cur["down"], cur["up"])); return 0
-            if tuned:
-                old = measure("прежний", dict(xh, mode="packet-up", **OLD), uid, domain, xb, tmp, backend=False)
-                if good(old):
-                    print("проверка скорости: в текущем режиме передача не проходит (HTTP вниз %s, вверх %s), в прежнем (packet-up) проходит" % (cur.get("down_code"), cur.get("up_code"))); return 1
-            print("проверка скорости: тестовый сервер недоступен, проверить нельзя (%s)" % (cur.get("err") or "HTTP вниз %s, вверх %s" % (cur.get("down_code"), cur.get("up_code")))); return 3
-        print("Скорость цепочки, измеренная на RELAY (без вашего канала до RELAY), %d МБ в каждую сторону" % SIZE_MB)
-        results = []
-        old_xh = dict(xh, mode="packet-up"); old_xh.update(OLD)
-        for name, x in ((("прежний (packet-up, POST 1 МБ, пауза 30 мс)", old_xh),) + ((("текущий (%s, из подписки)" % xh.get("mode", "auto"), xh),) if tuned else ())):
-            print("  измеряю: %s …" % name, flush=True)
-            results.append(measure(name, x, uid, domain, xb, tmp))
-    print()
-    print("  %-36s %12s %12s %10s" % ("профиль отправки", "вниз", "вверх", "вверх/вниз"))
-    for r in results:
-        if r.get("err"):
-            print("  %-36s %s" % (r["name"], r["err"])); continue
-        bad = r.get("down_code") != "200" or r.get("up_code") != "200"
-        ratio = r["up"] / r["down"] if r["down"] else 0
-        print("  %-36s %7.0f Мбит/с %7.0f Мбит/с %9.2f%s" % (r["name"], r["down"], r["up"], ratio, "   (HTTP %s/%s)" % (r.get("down_code"), r.get("up_code")) if bad else ""))
-    good = [r for r in results if not r.get("err")]
-    if not good:
-        return 1
-    cur = good[-1]
-    cp = lambda a, b: "%d%%" % a if a is not None else "—"
-    print("  процессор во время передачи: RELAY %.0f%% (вниз) / %.0f%% (вверх); BACKEND %s / %s" % (cur["cpu_relay_down"], cur["cpu_relay_up"], cp(cur.get("cpu_backend_down"), 0), cp(cur.get("cpu_backend_up"), 0)))
-    print()
-    if tuned and len(good) == 2 and good[0]["up"] > 0:
-        gain = (good[1]["up"] / good[0]["up"] - 1) * 100
-        print("  Вывод: текущий режим (%s) даёт %+.0f%% к скорости вверх относительно packet-up по умолчанию." % (xh.get("mode", "auto"), gain))
-    elif not tuned:
-        print("  Вывод: инбаунд пользователей работает как packet-up по умолчанию. Запустите скрипт — он предложит обновить компоненты (перевод на stream-up).")
-    hi = max(cur["cpu_relay_down"], cur["cpu_relay_up"], cur.get("cpu_backend_down") or 0, cur.get("cpu_backend_up") or 0)
-    if cur["up"] >= 0.7 * cur["down"]:
-        print("  Серверная часть не ограничивает отдачу (вверх не меньше 70%% от вниз).\n  Если на телефоне вверх заметно ниже, смотрите линию оператора и обновление подписки в приложении.")
-    elif hi >= 85:
-        print("  Упирается в процессор (до %.0f%%): нужен более мощный сервер или меньше одновременной нагрузки." % hi)
-    else:
-        print("  Вверх ниже вниз, процессор не загружен: повторите тест позже (скорость до тестового сервера и в самом интернете меняется) и сравните с --size 80.")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-__CHAIN_EOF_SPEEDTEST_PY__
-
-  cat > "$D/speed-tune.py" <<'__CHAIN_EOF_SPEED_TUNE_PY__'
-#!/usr/bin/env python3
-# Режим XHTTP в инбаунде пользователей (порт 21443): stream-up, как у туннеля. Режим попадает в ссылку подписки, клиенты получают его при обновлении подписки.
-# scMaxEachPostBytes, scMinPostsIntervalMs и scMaxBufferedPosts работают только в packet-up: в stream-up они не нужны, поэтому убираются
-# (только если заданы нашими значениями, значениями по умолчанию или пустые; чужие значения не трогаются).
-#   apply   перевести инбаунд на stream-up и убрать параметры packet-up; прежние значения запоминаются
-#   revert  вернуть запомненные прежние значения
-#   status  показать режим и параметры packet-up
-# Нужен перезапуск x-ui (его делает вызывающий скрипт). Код возврата: 0 — готово, 1 — ошибка.
-import json, os, shutil, sqlite3, sys, time
-
-DB = os.environ.get("CHAIN_XUI_DB", "/etc/x-ui/x-ui.db")
-PREV = os.environ.get("CHAIN_SPEED_TUNE_PREV", "/var/lib/chain/speed-tune.prev")
-MODE = "stream-up"
-# параметры только для packet-up и значения, которые ставил этот скрипт или Xray по умолчанию
-PACKET_ONLY = {"scMaxEachPostBytes": {"", "1200000-2000000", "1000000"},
-               "scMinPostsIntervalMs": {"", "8-14", "30"},
-               "scMaxBufferedPosts": {"", "12", "30"}}
-cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
-if not os.path.exists(DB):
-    print("база 3x-ui не найдена: %s" % DB); sys.exit(1)
-con = sqlite3.connect(DB, timeout=30)
-row = con.execute("select id, stream_settings from inbounds where port = 21443 limit 1").fetchone()
-if not row:
-    print("инбаунд пользователей (порт 21443) не найден"); sys.exit(1)
-iid, raw = row
-ss = json.loads(raw)
-xh = ss.setdefault("xhttpSettings", {})
-def save():
-    con.execute("update inbounds set stream_settings = ? where id = ?", (json.dumps(ss, ensure_ascii=False), iid)); con.commit()
-if cmd == "status":
-    print("mode=%s" % xh.get("mode", "(не задан, auto)"))
-    for k in PACKET_ONLY:
-        print("%s=%s" % (k, xh.get(k, "(не задан)")))
-elif cmd == "apply":
-    prev, changed, kept = {}, [], []
-    if xh.get("mode") != MODE:
-        prev["mode"] = xh.get("mode"); xh["mode"] = MODE; changed.append("mode=%s" % MODE)
-    for k, ok in PACKET_ONLY.items():
-        if k not in xh:
-            continue
-        if str(xh[k]) in ok:
-            prev[k] = xh.pop(k); changed.append("убран %s" % k)
-        else:
-            kept.append("%s=%s" % (k, xh[k]))
-    if kept:
-        print("оставлены чужие значения (в stream-up не действуют): " + ", ".join(kept))
-    if not changed:
-        print("unchanged"); sys.exit(0)
-    shutil.copy2(DB, "%s.bak-speed-%s" % (DB, time.strftime("%Y%m%d-%H%M%S")))
-    os.makedirs(os.path.dirname(PREV), exist_ok=True)
-    old = json.load(open(PREV)) if os.path.exists(PREV) else {}
-    for k, v in prev.items():
-        old.setdefault(k, v)   # прежние значения из первого применения не затираются
-    json.dump(old, open(PREV, "w"))
-    save()
-    print("changed: " + ", ".join(changed))
-elif cmd == "revert":
-    if not os.path.exists(PREV):
-        print("нет сохранённых прежних значений"); sys.exit(1)
-    prev = json.load(open(PREV))
-    for k, v in prev.items():
-        if v is None: xh.pop(k, None)
-        else: xh[k] = v
-    save(); os.remove(PREV)
-    print("reverted")
-else:
-    print("использование: speed-tune.py apply|revert|status"); sys.exit(1)
-__CHAIN_EOF_SPEED_TUNE_PY__
-
-  # BACKEND: firewall — только SSH (все остальные входящие закрыты)
+  # BACKEND: firewall — входящие только SSH, и только с RELAY (и с JumpHost, если он указан). Прочие правила ufw не сбрасываются.
+  # Использование: ufw-backend.sh RELAY_IP [JUMP_IP]; ufw-backend.sh --open — вернуть SSH для всех адресов
   cat > "$D/ufw-backend.sh" <<'EOF'
 set -e
 ports=$( {
@@ -3258,10 +2870,19 @@ ports=$( {
 } | grep -E '^[0-9]+$' | sort -un || true )
 [ -n "$ports" ] || { echo "sshd port not found" >&2; exit 1; }
 command -v ufw >/dev/null 2>&1 || { apt-get -o DPkg::Lock::Timeout=300 install -y ufw; }
-ufw --force reset >/dev/null
 ufw default deny incoming >/dev/null
 ufw default allow outgoing >/dev/null
-for p in $ports; do ufw allow "$p/tcp"; done
+if [ "${1:-}" = "--open" ]; then
+  for p in $ports; do ufw allow "$p/tcp"; done
+else
+  [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: ufw-backend.sh RELAY_IP [JUMP_IP] | --open" >&2; exit 1; }
+  for p in $ports; do
+    ufw --force delete allow "$p/tcp" >/dev/null 2>&1 || true   # общее разрешение SSH для всех адресов
+    for ip in "$@"; do
+      [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && ufw allow from "$ip" to any port "$p" proto tcp
+    done
+  done
+fi
 ufw --force enable
 ufw status
 EOF

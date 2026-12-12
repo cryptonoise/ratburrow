@@ -19,7 +19,7 @@ if [ ! -t 0 ] && [ -z "${RB_SELF:-}" ]; then
 fi
 [ -n "${RB_SELF:-}" ] && rm -f "$RB_SELF"
 
-RB_VERSION="3.5"
+RB_VERSION="3.6"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -754,7 +754,7 @@ echo "записей OOM: $oom, переполнений conntrack: $ctf"
 dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process|table full' | tail -n 3
 echo "— службы"
 bad=""
-for u in x-ui nginx chain-bridge chain-health.timer chain-memguard; do
+for u in x-ui nginx chain-bridge chain-health.timer; do
   if systemctl list-unit-files "$u*" --no-legend 2>/dev/null | grep -q .; then
     stt=$(systemctl is-active "$u" 2>/dev/null); echo "  $u: $stt"
     [ "$stt" = active ] || bad="$bad $u"

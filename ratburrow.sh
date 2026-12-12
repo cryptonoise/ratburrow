@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.60"
+RB_VERSION="4.61"
 NAME="RatBurrow"
 
 set -u
@@ -13,6 +13,7 @@ REPORT_FILE="${REPORT_FILE:-/root/chain-setup-report.txt}"
 LOG="${LOG:-/var/log/chain-setup.log}"
 MARKER_FILE="${MARKER_FILE:-/root/.chain-setup.installed}"
 PANEL_PORT=999
+NGINX_GEN="2"   # поколение шаблонов nginx и сайта на RELAY: увеличивается только при их изменении; обновление пересобирает конфиг nginx (и перезапускает nginx), лишь если поколение в метке отличается
 HONEYPOT_URL="${HONEYPOT_URL:-https://raw.githubusercontent.com/cryptonoise/ratburrow/refs/heads/main/rb-honeypot.sh}"   # генератор «живого» сайта (отдельный файл в репозитории)
 HONEYPOT_FILE="${HONEYPOT_FILE:-}"   # локальный rb-honeypot.sh вместо скачивания (для тестов/офлайна)
 HP_PROXY=""
@@ -480,6 +481,7 @@ BACKEND_PORT=${BACKEND_PORT:-}
 DOMAIN=${DOMAIN:-}
 XUI_BY_SCRIPT=${XUI_BY_SCRIPT:-}
 COMPONENTS=$RB_VERSION
+NGINX_GEN=${NGINX_GEN:-}
 XRAY_VERSION=${3:-}
 XRAY_SOURCE=script
 XRAY_UPDATED=$(date +%s)
@@ -839,7 +841,6 @@ KEY_PATH=${KEY_PATH:-}
 USER_PATH=${USER_PATH:-}
 TUNNEL_PATH=${TUNNEL_PATH:-}
 TUNNEL_UUID=${TUNNEL_UUID:-}
-HIDE_PANEL=${HIDE_PANEL:-}
 VER_PATH=${VER_PATH:-}
 TUNNEL_OBFS=${TUNNEL_OBFS:-}
 SUB_TITLE=${SUB_TITLE:-}
@@ -928,7 +929,6 @@ print_service_commands() {
     echo "     chain-health --show          мост, сквозная проверка, нагрузка, последние сбои (обновляется раз в 30 с)"
     echo "     chain-incident --show [N]    журнал сбоев /var/log/chain-incidents.log: что упало и почему"
     echo "     chain-failclosed             проверка: без моста RELAY не выпускает трафик пользователей в интернет"
-    echo "     chain-speedtest [--quick|--size МБ]   скорость цепочки, измеренная на RELAY (без вашего канала до RELAY): вниз/вверх по профилям отправки, загрузка процессора"
     echo "     chain-certcheck              срок сертификата и пробное продление (то же делает таймер раз в неделю)"
     echo "     chain-boot-test              автотест после перезагрузки (запускается сам через 3 минуты после старта)"
     echo "     chain-set-backend IP|any     сменить IP BACKEND, которому разрешён туннельный путь (any — без ограничения)"
@@ -1042,6 +1042,18 @@ menu() {
 
 
 # ───────────────────────── скрипты установки: make_scripts в файле rb-deploy.sh (подключается load_parts) ─────────────────────────
+
+# После сужения SSH на BACKEND проверяется новое соединение с RELAY (не то, что уже открыто); если оно не открывается, SSH возвращается для всех адресов
+backend_ssh_recheck() {
+  local px=()
+  [ -z "$JUMP_IP" ] || px=(-o "ProxyCommand=$(jump_proxy)")
+  if ssh -i "$KEY_FILE" -p "$BACKEND_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o BatchMode=yes "${px[@]}" "root@$BACKEND_IP" true >>"$LOG" 2>&1; then
+    ok "SSH на BACKEND: доступ с RELAY работает, остальные адреса закрыты"
+  else
+    warn "новое SSH-соединение с RELAY не открылось: возвращаю SSH на BACKEND для всех адресов"
+    rscript "$TMPD/ufw-backend.sh" --open >>"$LOG" 2>&1 || warn "не удалось вернуть SSH для всех адресов (см. лог)"
+  fi
+}
 
 # ───────────────────────── RELAY: локальные помощники ─────────────────────────
 lscript() { local f="$1"; shift; bash -s -- "$@" < "$f"; }   # запуск скрипта на ЭТОМ сервере
@@ -1373,17 +1385,26 @@ EOT
   systemctl enable --now chain-site-refresh.timer chain-site-warm.timer >/dev/null 2>&1 || true
 }
 site_nginx_apply() { site_deps || return 1; python3 "$TMPD/site-nginx.py"; }
-# Пересоздание сайта новой версией генератора с новым случайным сидом (новый дизайн, название, контакты): сначала во временный каталог, затем замена; при сбое остаётся прежний сайт. Эндпоинты выбираются заново отдельным шагом (site_endpoints_rebuild)
+# Пересоздание сайта новой версией генератора: только если версия генератора (HP_VERSION) отличается от той, что построила сайт. Сид сохраняется,
+# поэтому название, дизайн, контакты и расписание записей остаются прежними: сайт меняется как настоящий, а не меняет личность при каждом обновлении
+# скрипта. Сначала во временный каталог, затем замена; при сбое остаётся прежний сайт.
 site_rebuild() {
   site_deps || { echo "не удалось установить зависимости сайта (python3, curl, nginx)"; return 1; }
-  local root="/var/www/honeypot/$DOMAIN" new="/var/www/honeypot/.rb-new-$DOMAIN" old="/var/www/honeypot/.rb-old-$DOMAIN" oldn newn
+  local root="/var/www/honeypot/$DOMAIN" new="/var/www/honeypot/.rb-new-$DOMAIN" old="/var/www/honeypot/.rb-old-$DOMAIN" oldn newn hv cur seed
   [ -d "$root" ] || { echo "каталог сайта не найден: $root"; return 1; }
   rm -rf "$new" "$old"
   HP_PROXY=$(github_proxy_open)
   if ! honeypot_fetch; then github_proxy_close "$HP_PROXY"; HP_PROXY=""; return 1; fi
   github_proxy_close "$HP_PROXY"; HP_PROXY=""
+  hv=$(sed -n 's/^HP_VERSION="\(.*\)"/\1/p' "$TMPD/rb-honeypot.sh" | head -n1)
+  cur=$(sed -n 's/.*"hp_version":"\([^"]*\)".*/\1/p' "$root/.site/meta.json" 2>/dev/null | head -n1)
+  if [ -n "$hv" ] && [ "$hv" = "$cur" ]; then
+    echo "сайт не менялся: версия генератора $hv совпадает с установленной (название, дизайн, контакты и записи сохраняются)"
+    return 0
+  fi
+  seed=$(head -n1 "$root/.site/seed" 2>/dev/null | tr -cd '0-9')
   oldn=$(sed -n 's/.*og:site_name" content="\([^"]*\)".*/\1/p' "$root/index.html" | head -n1)
-  env HONEYPOT_DRYRUN=1 HONEYPOT_WEBROOT="$new" bash "$TMPD/rb-honeypot.sh" "$DOMAIN" || { rm -rf "$new"; return 1; }
+  env HONEYPOT_DRYRUN=1 HONEYPOT_WEBROOT="$new" ${seed:+HONEYPOT_SEED="$seed"} bash "$TMPD/rb-honeypot.sh" "$DOMAIN" || { rm -rf "$new"; return 1; }
   [ -s "$new/index.html" ] || { echo "генератор не создал index.html"; rm -rf "$new"; return 1; }
   newn=$(sed -n 's/.*og:site_name" content="\([^"]*\)".*/\1/p' "$new/index.html" | head -n1)
   if ! mv "$root" "$old" || ! mv "$new" "$root"; then
@@ -1391,28 +1412,27 @@ site_rebuild() {
     echo "замена каталога сайта не удалась, прежний сайт возвращён"; return 1
   fi
   rm -rf "$old"
-  echo "сайт создан заново (новый дизайн, название и контакты): «$oldn» → «$newn»"
+  echo "сайт пересобран генератором ${hv:-?} (было ${cur:-?}), сид сохранён: «$oldn» → «$newn»"
 }
-# webBasePath панели 3x-ui сейчас (нужен, чтобы пересобрать nginx-конфиг на обновлении с новым набором эндпоинтов)
-current_xui_webpath() { sqlite3 /etc/x-ui/x-ui.db "select value from settings where key='webBasePath'" 2>/dev/null; }
 
-# Новый случайный набор служебных эндпоинтов сайта и пересборка nginx-конфига с ним (секретные пути VLESS/туннеля/версии не меняются).
-# Используется при обновлении компонентов (при установке эндпоинты и так выбираются заново через run_install).
-site_endpoints_rebuild() {
-  local xw bak="$TMPD/endpoints.old"
+# Пересборка конфига nginx RELAY новым шаблоном. Служебные эндпоинты сайта и секретные пути VLESS/туннеля/версии не меняются:
+# эндпоинты выбираются один раз при установке (заново — только если файла со списком нет).
+site_nginx_rebuild() {
+  local bak="$TMPD/endpoints.old"
   cp -f /etc/chain-site.endpoints "$bak" 2>/dev/null || : > "$bak"
-  EP_LIST=$(python3 "$TMPD/site-endpoints.py" 2>>"$LOG") || { echo "не удалось выбрать новые эндпоинты"; return 1; }
-  xw=$(current_xui_webpath)
-  if [ -z "$xw" ]; then
-    [ -s "$bak" ] && cp -f "$bak" /etc/chain-site.endpoints
-    echo "не удалось определить путь панели 3x-ui (webBasePath): прежние эндпоинты оставлены"; return 1
+  if [ ! -s /etc/chain-site.endpoints ]; then
+    python3 "$TMPD/site-endpoints.py" >>"$LOG" 2>&1 || { echo "не удалось выбрать эндпоинты сайта"; return 1; }
   fi
-  if ! python3 "$TMPD/nginx-final.py" "$DOMAIN" "$xw" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" 1 "$VER_PATH"; then
+  if ! python3 "$TMPD/nginx-final.py" "$DOMAIN" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" "$VER_PATH"; then
     [ -s "$bak" ] && cp -f "$bak" /etc/chain-site.endpoints
-    echo "nginx не принял новый набор: возвращены прежние эндпоинты"; return 1
+    echo "nginx не принял новый конфиг"; return 1
   fi
   lscript "$TMPD/sub-setup.sh" "$DOMAIN" https "$SUB_TITLE" >>"$LOG" 2>&1 || true   # вернуть путь подписки в конфиг сразу (иначе появится после таймера sync-sub-path)
-  echo "новые эндпоинты: $EP_LIST"
+  echo "конфиг nginx пересобран; служебные эндпоинты сайта сохранены"
+}
+# пересборка конфига и дополнений сайта одним шагом; успех отмечается файлом (шаг идёт в подоболочке), по нему поколение записывается в метку
+site_nginx_regen() {
+  site_nginx_rebuild && site_nginx_apply && : > "$TMPD/nginx-gen-ok"
 }
 
 site_verify() {
@@ -1543,7 +1563,6 @@ run_install() {  # run_install [reinstall] — reinstall: канал уже на
     DOMAIN=""
   done
   EMAIL="admin@$DOMAIN"   # e-mail для Let's Encrypt: не спрашиваем
-  HIDE_PANEL=1   # веб-доступ к панели 3x-ui всегда закрыт: панель открывается только через SSH-туннель
   TUNNEL_OBFS=0   # обфускация HTTP-заголовков туннеля выключена: внутри TLS 1.3 она не видна; размер padding (100-1000 Б) работает и без неё
   while true; do
     ask SUB_TITLE "Название подписки (показывается в клиентах)" "${SUB_TITLE:-VPN}"
@@ -1630,7 +1649,7 @@ run_install() {  # run_install [reinstall] — reinstall: канал уже на
 
   # [7] nginx временный
   section "RELAY: nginx (временный конфиг)"
-  step_run "nginx: временный HTTP-конфиг для выпуска сертификата" lscript "$TMPD/nginx-temp.sh" "$DOMAIN" "$xw" "$HIDE_PANEL" || die "nginx не настроился"
+  step_run "nginx: временный HTTP-конфиг для выпуска сертификата" lscript "$TMPD/nginx-temp.sh" "$DOMAIN" || die "nginx не настроился"
 
   # [8] сертификат
   section "Сертификат Let's Encrypt"
@@ -1654,17 +1673,15 @@ run_install() {  # run_install [reinstall] — reinstall: канал уже на
   step_run "3x-ui: инбаунд пользователей (VLESS+XHTTP), инбаунд туннеля (reverse), маршрутизация" chain_inbounds || die "не удалось настроить 3x-ui через API (см. лог)"
   chain_load || die "3x-ui не вернул идентификаторы инбаундов (см. лог)"
   save_conf
-  step_run "nginx: сертификат, секретные пути, «живые» эндпоинты, автопродление (панель: скрыта)" python3 "$TMPD/nginx-final.py" "$DOMAIN" "$xw" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" "$HIDE_PANEL" "$VER_PATH" || die "не удалось включить финальный конфиг nginx"
+  step_run "nginx: сертификат, секретные пути, «живые» эндпоинты, автопродление (панель: скрыта)" python3 "$TMPD/nginx-final.py" "$DOMAIN" "$USER_PATH" "$TUNNEL_PATH" "$CHAIN_USER_PORT" "$CHAIN_TUNNEL_PORT" "$BACKEND_IP" "$VER_PATH" || die "не удалось включить финальный конфиг nginx"
   step_run "nginx: кэш и сжатие статики сайта, форма, журнал страниц сайта" site_nginx_apply || warn "дополнения nginx для сайта не применены (см. лог)"
   step_run "nginx: возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 2 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
   step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
   /usr/local/bin/sync-sub-path >>"$LOG" 2>&1 || true
   step_run "3x-ui: журналы Xray отключены, буфер соединения Xray уменьшен под объём памяти" python3 "$TMPD/relay-harden.py" || warn "журналы и буфер Xray не изменены (см. лог)"
-  step_run "Режим stream-up в инбаунде пользователей" python3 "$TMPD/speed-tune.py" apply || warn "режим инбаунда пользователей не проверен (см. лог)"
   step_run "Перезапуск 3x-ui (применение маршрутизации)" bash -c 'systemctl restart x-ui && sleep 4 && systemctl is-active --quiet x-ui' || warn "x-ui не перезапустился"
   step_run "chain-health, автотест после перезагрузки, проверка сертификата, счётчик соединений" lscript "$TMPD/health-relay.sh" "$VER_PATH" || warn "chain-health установлен не полностью (см. лог)"
   install -m 755 "$TMPD/failclosed.py" /usr/local/bin/chain-failclosed
-  install -m 755 "$TMPD/speedtest.py" /usr/local/bin/chain-speedtest
   install -m 755 "$TMPD/xray-compare.sh" /usr/local/bin/chain-xray-compare
 
   # [10] мост на BACKEND
@@ -1715,7 +1732,12 @@ run_install() {  # run_install [reinstall] — reinstall: канал уже на
 
   # [12] firewall BACKEND и итог
   section "BACKEND: firewall и итог"
-  step_run -q "ufw: SSH сохранён, все остальные входящие закрыты" rscript "$TMPD/ufw-backend.sh" || warn "firewall BACKEND не настроен (см. лог)"
+  if [ "${LOCAL_BACKEND:-0}" = 1 ]; then
+    step_run -q "ufw: SSH сохранён, все остальные входящие закрыты" rscript "$TMPD/ufw-backend.sh" --open || warn "firewall BACKEND не настроен (см. лог)"
+  else
+    step_run -q "ufw: входящие закрыты, SSH только с RELAY${JUMP_IP:+ и JumpHost}" rscript "$TMPD/ufw-backend.sh" "$RELAY_IP" ${JUMP_IP:+"$JUMP_IP"} || warn "firewall BACKEND не настроен (см. лог)"
+    backend_ssh_recheck
+  fi
   if [ $CHECK_FAIL -eq 1 ]; then write_marker "check-failed"; else write_marker "done"; fi
   ok "настройки сохранены: $CONF_FILE, метка установки: $MARKER_FILE"
 
@@ -1804,6 +1826,7 @@ component_markers() {
   [ -n "$bv" ] && { marker_set_backend XRAY_VERSION "$bv"; marker_set_backend XRAY_SOURCE detected; marker_set_backend XRAY_UPDATED "$now"; marker_set_backend PEER_XRAY_VERSION "${lv:-}"; marker_set_backend PEER_XRAY_SEEN "$now"; }
   [ -n "$lv" ] && { marker_set XRAY_VERSION "$lv"; marker_set XRAY_SOURCE detected; marker_set XRAY_UPDATED "$now"; }
   [ -n "$bv" ] && { marker_set PEER_XRAY_VERSION "$bv"; marker_set PEER_XRAY_SEEN "$now"; }
+  [ -f "$TMPD/nginx-gen-ok" ] && marker_set NGINX_GEN "$NGINX_GEN"
   marker_set COMPONENTS "$RB_VERSION"   # RELAY — последним: пока его нет, RELAY не обращается к BACKEND командой «версия»
 }
 # флаг плановых работ: chain-health в это время не записывает остановку служб как сбой (флаг устаревает через 20 минут)
@@ -1832,32 +1855,39 @@ _run_component_update() {
   echo
   info "RELAY: chain-health запоминает версию Xray в метке (в том числе после обновления через панель 3x-ui); с BACKEND версия сверяется только при запуске скрипта; изменения — в журнале сбоев"
   info "BACKEND: сторож запоминает версию Xray моста; при запуске скрипта RELAY спрашивает её по тому же ограниченному SSH-ключу (команда «версия»)"
-  info "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY); инбаунд пользователей переводится на stream-up (как туннель), параметры packet-up убираются; клиенты получают режим с подпиской — при неудачной проверке всё возвращается"
-  info "RELAY: nginx перезапустится с MALLOC_* (иначе память воркера раздувается до сотен МБ из-за фрагментации heap) и окном HTTP/2 2 МБ на поток (вместо 4 МБ), кадрами 16 КБ и буфером чтения 64 КБ для XHTTP: соединения оборвутся на несколько секунд"
-  info "RELAY: сайт (Honeypot) пересоздаётся новой версией генератора: блог с записями по расписанию, обложки, форма, служебные файлы, другие имена классов; дизайн, название и контакты создаются заново; при сбое остаётся прежний сайт"
-  info "RELAY: служебные эндпоинты сайта (health/status/ping и т. п.) выбираются заново — новый случайный набор путей, конфиг nginx пересобирается, старые файлы эндпоинтов удаляются; секретные пути VLESS, туннеля и версии Xray не меняются"
+  if [ "$(marker_get NGINX_GEN)" != "$NGINX_GEN" ]; then
+    info "RELAY: шаблон nginx обновляется (убрана публикация панели и лишний заголовок, мягче лимит частоты, окно HTTP/2 2 МБ, кадры 16 КБ, MALLOC_*): nginx перезапустится, соединения оборвутся на несколько секунд"
+  else
+    info "RELAY: шаблон nginx не менялся: конфиг и перезапуск nginx не требуются"
+  fi
+  info "RELAY: сайт (Honeypot) пересобирается, только если изменилась версия генератора; название, дизайн, контакты и расписание записей сохраняются (сид прежний)"
+  info "RELAY: служебные эндпоинты сайта (health/status/ping и т. п.) и секретные пути VLESS, туннеля и версии Xray не меняются"
   info "RELAY и BACKEND: fq на сетевом интерфейсе (BBR без fq работает без pacing; поднимается и при загрузке), кольцо приёма сетевой карты на максимум при загрузке"
-  info "RELAY и BACKEND: zram-своп, потолок TCP-памяти и размеров сокетных буферов, защита x-ui, Xray и моста от OOM с автоперезапуском (лимиты и earlyoom версии 4.16 убираются); в инбаунде пользователей сервер буферизует не более 12 POST вне очереди вместо 30"
+  info "RELAY и BACKEND: zram-своп, потолок TCP-памяти и размеров сокетных буферов, защита x-ui, Xray и моста от OOM с автоперезапуском"
   [ "$TUNNEL_ROTATE" = 0 ] || info "BACKEND: соединениям моста задаётся случайный срок жизни $TUNNEL_ROTATE с (если его ещё нет в конфиге моста); мост перезапустится один раз, идущие загрузки после этого не обрываются"
-  info "пользователи, пути клиентов, подписка и сертификат не меняются; 3x-ui перезапустится один раз (потоки оборвутся на несколько секунд, мост переподключится сам)"
+  info "пользователи, пути клиентов, подписка и сертификат не меняются; 3x-ui перезапускается не более одного раза и только если изменились его настройки (потоки оборвутся на несколько секунд, мост переподключится сам)"
   confirm "Обновить компоненты?" || { echo "  Отменено."; return 0; }
   section "Подключение к BACKEND"
   ask_backend
   [ "${LOCAL_BACKEND:-0}" = 1 ] || ssh_connect
   make_scripts
+  rm -f "$TMPD/xui-restart" "$TMPD/nginx-gen-ok"
+  local NGEN_DO=0
+  [ "$(marker_get NGINX_GEN)" = "$NGINX_GEN" ] || NGEN_DO=1
   section "Журнал сбоев и версии Xray на RELAY"
   step_run "RELAY: проверка клиента туннеля в базе 3x-ui (после ручного обновления панели)" relay_tunnel_verify || warn "клиент туннеля не проверен (см. лог)"
   step_run "Журнал сбоев на RELAY и BACKEND (записи «ИНФО»)" install_incident_log || die "журнал сбоев не обновлён (см. лог)"
   step_run "RELAY: chain-health (версия Xray, сверка с BACKEND)" lscript "$TMPD/health-relay.sh" "$VER_PATH" || die "RELAY не обновлён (см. лог)"
-  step_run "RELAY: nginx — возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 2 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
-  step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск)" lscript "$TMPD/mem-tune.sh" apply || warn "ограничения памяти применены не полностью (см. лог)"
-  step_run "RELAY: chain-speedtest (скорость цепочки без вашего канала до RELAY)" install -m 755 "$TMPD/speedtest.py" /usr/local/bin/chain-speedtest || warn "chain-speedtest не установлен"
+  step_run "RELAY: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск), очистка дискового свопа" lscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти применены не полностью (см. лог)"
   step_run "RELAY: chain-xray-compare (сравнение версий Xray на RELAY и BACKEND)" install -m 755 "$TMPD/xray-compare.sh" /usr/local/bin/chain-xray-compare || warn "chain-xray-compare не установлен"
   step_run "RELAY: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" net_tune_install || warn "fq на RELAY не применён (см. лог)"
+  step_run "RELAY: удаление устаревших файлов (chain-speedtest)" rm -f /usr/local/bin/chain-speedtest /var/lib/chain/speed-tune.prev || true
   section "Сайт (Honeypot)"
-  step_run "RELAY: сайт — пересоздание новой версией генератора" site_rebuild || warn "сайт не пересоздан (см. лог): остался прежний"
-  step_run "RELAY: новый набор служебных эндпоинтов, nginx-конфиг пересобран" site_endpoints_rebuild || warn "эндпоинты не обновлены (см. лог): остались прежние"
-  step_run "RELAY: nginx — кэш и сжатие статики, форма, журнал страниц сайта" site_nginx_apply || warn "дополнения nginx для сайта не применены (см. лог)"
+  step_run "RELAY: сайт — пересборка, если изменилась версия генератора (сид сохраняется)" site_rebuild || warn "сайт не пересобран (см. лог): остался прежний"
+  if [ "$NGEN_DO" = 1 ]; then
+    step_run "RELAY: nginx — возврат освобождённой памяти системе (MALLOC_*), окно HTTP/2 2 МБ; перезапуск nginx" lscript "$TMPD/nginx-malloc.sh" || warn "ограничение памяти nginx не применено (см. лог)"
+    step_run "RELAY: nginx — новый шаблон конфига, кэш и сжатие статики, форма, журнал страниц сайта" site_nginx_regen || warn "конфиг nginx не обновлён (см. лог): остался прежний"
+  fi
   step_run "RELAY: chain-site-refresh (публикация записей) и таймеры сайта" site_runtime_install || warn "таймеры сайта установлены не полностью (см. лог)"
   step_run "RELAY: первая публикация записей" /usr/local/bin/chain-site-refresh || true
   step_run "RELAY: проверка сайта по HTTPS" site_verify || warn "главная страница не ответила кодом 200 (см. лог)"
@@ -1866,10 +1896,9 @@ _run_component_update() {
   step_run "Сторож моста (запоминает версию Xray) и команда «версия» для RELAY" rscript "$TMPD/watchdog-install.sh" "$TUNNEL_CONNECTIONS" "$TUNNEL_ROTATE" || die "BACKEND не обновлён (см. лог)"
   step_run "BACKEND: защита от нехватки памяти (zram-своп, потолок TCP-памяти, защита x-ui и Xray от OOM, автоперезапуск); мост перезапустится" rscript "$TMPD/mem-tune.sh" apply activate || warn "ограничения памяти на BACKEND применены не полностью (см. лог)"
   step_run "BACKEND: fq на интерфейсе (сразу) и кольцо приёма сетевой карты (при загрузке)" rscript "$TMPD/net-tune.sh" || warn "fq на BACKEND не применён (см. лог)"
-  section "Скорость отправки"
-  step_run "RELAY: журналы Xray и буфер соединения в 3x-ui (перезапуск x-ui, если шаблон изменился)" apply_relay_harden || warn "журналы и буфер Xray не изменены (см. лог)"
-  step_run "Режим stream-up в инбаунде пользователей: применение и проверка (при неудаче откат)" apply_speed_tuning || warn "режим stream-up не применён (подробности в логе); остальное обновлено"
-  step_run "RELAY: снятие лимитов версии 4.16 (перезапуск x-ui, если они ещё действуют), очистка дискового свопа" lscript "$TMPD/mem-tune.sh" activate || warn "лимиты памяти не активированы (см. лог)"
+  section "Настройки 3x-ui"
+  step_run "RELAY: журналы Xray и буфер соединения в 3x-ui" apply_relay_harden || warn "журналы и буфер Xray не изменены (см. лог)"
+  step_run "RELAY: перезапуск 3x-ui (один раз, только если настройки менялись)" xui_apply_restart || warn "x-ui не перезапущен (см. лог)"
   section "Метка установки"
   step_run "Версии Xray и версия компонентов записаны в метку на RELAY и BACKEND" component_markers || warn "метка обновлена не полностью"
   show_health_block
@@ -1941,59 +1970,30 @@ startup_checks() {
 
 # Клиент туннеля (reverse r-tunnel) в базе 3x-ui: после ручного обновления панели поле может пропасть (мост подключён, а интернета нет)
 relay_tunnel_verify() {
-  local out i
+  local out
   out=$(python3 "$TMPD/relay-tunnel-verify.py" 2>>"$LOG") || { echo "$out"; return 1; }
   echo "$out"
-  case "$out" in
-    *"нужен перезапуск"*)
-      systemctl restart x-ui
-      for i in $(seq 1 20); do systemctl is-active --quiet x-ui && break; sleep 2; done
-      wait_bridge || true ;;
-  esac
+  case "$out" in *"нужен перезапуск"*) : > "$TMPD/xui-restart" ;; esac   # перезапуск x-ui — один, в конце (xui_apply_restart)
   return 0
 }
 
 # Журналы Xray и буфер соединения в шаблоне 3x-ui: x-ui перезапускается только если шаблон изменился
 apply_relay_harden() {
-  local out i
+  local out
   out=$(python3 "$TMPD/relay-harden.py" 2>>"$LOG") || { echo "$out"; return 1; }
   echo "$out"
-  case "$out" in
-    *"нужен перезапуск"*)
-      systemctl restart x-ui
-      for i in $(seq 1 20); do systemctl is-active --quiet x-ui && break; sleep 2; done
-      wait_bridge || true ;;
-  esac
+  case "$out" in *"нужен перезапуск"*) : > "$TMPD/xui-restart" ;; esac   # перезапуск x-ui — один, в конце (xui_apply_restart)
   return 0
 }
-
-# Режим stream-up в инбаунде пользователей (параметры packet-up убираются): применение, перезапуск x-ui, проверка (скорость и сквозная проверка),
-# откат при неудаче. Серверу значения нужны, чтобы принимать крупные POST, клиентам они приходят с подпиской.
-apply_speed_tuning() {
-  local out rc=0 i
-  out=$(python3 "$TMPD/speed-tune.py" apply 2>>"$LOG") || { echo "не удалось изменить инбаунд пользователей"; return 1; }
-  echo "$out"
-  case "$out" in unchanged*) return 0 ;; esac
-  load_user_id >/dev/null 2>&1 || true
+# единственный перезапуск x-ui за обновление: только если шаги выше изменили его настройки
+xui_apply_restart() {
+  local i
+  [ -f "$TMPD/xui-restart" ] || { echo "настройки 3x-ui не менялись: перезапуск не нужен"; return 0; }
   systemctl restart x-ui
-  for i in $(seq 1 20); do
-    systemctl is-active --quiet x-ui && ss -tlnH "( sport = :21443 )" 2>/dev/null | grep -q . && break
-    sleep 2
-  done
+  for i in $(seq 1 20); do systemctl is-active --quiet x-ui && break; sleep 2; done
+  systemctl is-active --quiet x-ui || { echo "x-ui не запустился после перезапуска"; return 1; }
   wait_bridge || true
-  /usr/local/bin/chain-speedtest --check >"$TMPD/speedcheck.out" 2>&1 || rc=$?
-  cat "$TMPD/speedcheck.out"
-  if [ "$rc" -ne 1 ] && [ -n "${CHAIN_USER_ID:-}" ] && ! selftest_retry; then rc=1; echo "сквозная проверка после изменения не прошла"; fi
-  if [ "$rc" -eq 1 ]; then
-    python3 "$TMPD/speed-tune.py" revert >>"$LOG" 2>&1 || true
-    systemctl restart x-ui
-    for i in $(seq 1 20); do systemctl is-active --quiet x-ui && break; sleep 2; done
-    /usr/local/bin/chain-incident "скорость" "перевод на stream-up отменён" "проверка после изменения не прошла, возвращены прежние значения" >/dev/null 2>&1 || true
-    echo "возвращены прежние значения"
-    return 1
-  fi
-  [ "$rc" -eq 3 ] && echo "тестовый сервер скорости недоступен: параметры оставлены (сквозная проверка прошла)"
-  return 0
+  rm -f "$TMPD/xui-restart"
 }
 
 # ───────────────────────── синхронизация версий Xray ─────────────────────────
@@ -2119,7 +2119,7 @@ relay_uninstall() {  # relay_uninstall rm_xui rm_web
   systemctl disable --now chain-site-refresh.timer chain-site-warm.timer sync-sub-path.timer chain-xray-version.timer chain-xray-version.path chain-health.timer chain-certcheck.timer chain-boot-test.timer >/dev/null 2>&1 || true
   rm -rf /var/lib/chain /var/lib/chain-incident
   rm -f /etc/systemd/system/chain-certcheck.service /etc/systemd/system/chain-certcheck.timer /etc/systemd/system/chain-boot-test.service /etc/systemd/system/chain-boot-test.timer \
-    /usr/local/bin/chain-certcheck /usr/local/bin/chain-boot-test /usr/local/bin/chain-failclosed /usr/local/bin/chain-incident /etc/logrotate.d/chain-incidents \
+    /usr/local/bin/chain-certcheck /usr/local/bin/chain-boot-test /usr/local/bin/chain-failclosed /usr/local/bin/chain-speedtest /usr/local/bin/chain-incident /etc/logrotate.d/chain-incidents \
     /etc/nginx/conf.d/chain-status.conf /etc/systemd/journald.conf.d/chain-limits.conf /root/.ssh/chain-restart /root/.ssh/chain-restart.pub
   rm -f /var/log/chain-incidents.log /var/log/chain-incidents.log.*
   rm -f /etc/systemd/system/chain-health.service /etc/systemd/system/chain-health.timer /usr/local/bin/chain-health /run/chain-health.lock
@@ -2132,7 +2132,7 @@ relay_uninstall() {  # relay_uninstall rm_xui rm_web
     /etc/chain-site.domain
   if [ "$rm_web" = 1 ]; then
     rm -f /etc/systemd/system/nginx.service.d/chain-malloc.conf; rmdir /etc/systemd/system/nginx.service.d 2>/dev/null || true
-    rm -f /etc/nginx/sites-enabled/xpn.conf /etc/nginx/sites-available/xpn.conf /etc/nginx/sites-enabled/apex.conf /etc/nginx/sites-available/apex.conf \
+    rm -f /etc/nginx/sites-enabled/xpn.conf /etc/nginx/sites-available/xpn.conf \
       /etc/nginx/conf.d/chain-limit.conf /etc/nginx/snippets/chain-headers.conf /etc/nginx/chain-backend.conf
     [ -n "$d" ] && { certbot delete --cert-name "$d" --non-interactive >/dev/null 2>&1 || true; rm -rf "/var/www/honeypot/$d"; }
     nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
@@ -2211,7 +2211,7 @@ do_uninstall() {
   fi
   # на RELAY удаляется только то, что установил скрипт
   if [ "$(marker_get XUI_BY_SCRIPT)" != 0 ] && [ -d /usr/local/x-ui ]; then rm_xui=1; fi
-  if [ -f /etc/nginx/sites-available/xpn.conf ] || [ -f /etc/nginx/sites-available/apex.conf ] || { [ -n "$d" ] && [ -d "/var/www/honeypot/$d" ]; }; then rm_web=1; fi
+  if [ -f /etc/nginx/sites-available/xpn.conf ] || { [ -n "$d" ] && [ -d "/var/www/honeypot/$d" ]; }; then rm_web=1; fi
   echo
   echo "${B}Будет удалено${R}"
   thin
