@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: подготовка сервера (run_prepare и помощники sshd).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.64"
+RB_PART_VERSION="4.65"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # Убираем противоречащие настройки в drop-in конфигах sshd: Include стоит в начале sshd_config,
@@ -183,7 +183,7 @@ run_prepare() {
   echo
   echo "${B}Подготовка сервера${R}"
   thin
-  info "обновление системы, fail2ban, SSH (свой порт, вход только по ключу), автообновления, fastfetch"
+  info "обновление системы, fail2ban, SSH (свой порт, вход только по ключу), автообновления (с автоперезагрузкой, если она нужна), fastfetch"
   info "выполняется на ЭТОМ сервере: запустите скрипт отдельно на RELAY и на BACKEND"
   [ -f "$MARKER_FILE" ] && warn "установка туннеля/панели уже выполнена: после смены SSH-порта укажите новый порт при следующих запусках"
   confirm "Начать подготовку?" || { echo "  Отменено."; return 0; }
@@ -330,6 +330,13 @@ rc=0
     apt-get autoremove -y || rc=1
     echo "===== $(date '+%F %T') done rc=$rc ====="
 } >> "$LOG_FILE" 2>&1
+# если обновления потребовали перезагрузки (ядро, системные библиотеки) и apt отработал без ошибок — перезагружаем сервер
+if [ "$rc" = 0 ] && [ -f /var/run/reboot-required ]; then
+    echo "===== $(date '+%F %T') reboot: после обновления нужна перезагрузка, выполняется через 1 минуту =====" >> "$LOG_FILE"
+    [ -x /usr/local/bin/chain-incident ] && /usr/local/bin/chain-incident --info "автообновление" "перезагрузка сервера после обновлений (требовалась для ядра или системных библиотек)" >/dev/null 2>&1
+    sync
+    shutdown -r +1 "автообновление: перезагрузка после установки обновлений" >> "$LOG_FILE" 2>&1
+fi
 exit $rc
 EOF
   chmod 0755 "$UPDATE_SCRIPT"
@@ -339,7 +346,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EOF
   chmod 0644 "$PR/etc/cron.d/daily-security-update"
   systemctl is-active --quiet cron || systemctl start cron >/dev/null 2>&1 || true
-  ok "автообновления настроены (ежедневно в 03:00)"
+  ok "автообновления настроены (ежедневно в 03:00; если нужна перезагрузка — сервер перезагрузится сам)"
 
   # [6] fastfetch
   section "Fastfetch"

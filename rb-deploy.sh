@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.64"
+RB_PART_VERSION="4.65"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -2448,6 +2448,7 @@ else
         good "последний запуск $st → $dt: без ошибок"
       fi
     fi
+    if grep -q ' reboot: ' <<<"$block"; then note "после этого обновления сервер был автоматически перезагружен"; fi
     # свежесть: расписание суточное, допускаем 26 часов
     age=$(( now - se ))
     cm=$(stat -c %Y "$CRONF" 2>/dev/null || echo 0)
@@ -2464,7 +2465,9 @@ else
   fi
 fi
 # 3. что осталось
-if [ -f /var/run/reboot-required ]; then wrn "нужна перезагрузка (обновлено ядро или системные библиотеки)"; else good "перезагрузка не требуется"; fi
+if [ -f /var/run/reboot-required ]; then
+  if grep -q 'reboot-required' "$SCR" 2>/dev/null; then wrn "нужна перезагрузка: сервер перезагрузится сам при ближайшем ночном обновлении"; else wrn "нужна перезагрузка (обновлено ядро или системные библиотеки), автоперезагрузка в скрипте обновления не настроена"; fi
+else good "перезагрузка не требуется"; fi
 pend=$(apt-get -s upgrade 2>/dev/null | grep -c '^Inst ')
 note "пакетов ждёт обновления (по локальному списку): ${pend:-0}"
 echo
@@ -2476,8 +2479,8 @@ elif [ $warn -eq 1 ]; then echo "  ${Y}${B}Итог: есть замечания
 else echo "  ${G}${B}Итог: всё в порядке${X}"; exit 0; fi
 EOT_AU
 chmod +x /usr/local/bin/chain-autoupdate
-# старый скрипт ежедневного обновления не записывал код завершения: обновляем (только если он есть и без «rc=»)
-if [ -f /usr/local/sbin/daily-security-update.sh ] && ! grep -q 'rc=' /usr/local/sbin/daily-security-update.sh; then
+# старый скрипт ежедневного обновления не записывал код завершения и не перезагружал сервер: обновляем (только если он есть и без проверки reboot-required)
+if [ -f /usr/local/sbin/daily-security-update.sh ] && ! grep -q 'reboot-required' /usr/local/sbin/daily-security-update.sh; then
 cat > /usr/local/sbin/daily-security-update.sh <<'EOT_DU'
 #!/bin/bash
 export DEBIAN_FRONTEND=noninteractive
@@ -2491,6 +2494,13 @@ rc=0
     apt-get autoremove -y || rc=1
     echo "===== $(date '+%F %T') done rc=$rc ====="
 } >> "$LOG_FILE" 2>&1
+# если обновления потребовали перезагрузки (ядро, системные библиотеки) и apt отработал без ошибок — перезагружаем сервер
+if [ "$rc" = 0 ] && [ -f /var/run/reboot-required ]; then
+    echo "===== $(date '+%F %T') reboot: после обновления нужна перезагрузка, выполняется через 1 минуту =====" >> "$LOG_FILE"
+    [ -x /usr/local/bin/chain-incident ] && /usr/local/bin/chain-incident --info "автообновление" "перезагрузка сервера после обновлений (требовалась для ядра или системных библиотек)" >/dev/null 2>&1
+    sync
+    shutdown -r +1 "автообновление: перезагрузка после установки обновлений" >> "$LOG_FILE" 2>&1
+fi
 exit $rc
 EOT_DU
 chmod 0755 /usr/local/sbin/daily-security-update.sh
