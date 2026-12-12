@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.61"
+RB_PART_VERSION="4.62"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -2403,10 +2403,6 @@ PY
 }
 old=$(setip "$NEW") || { echo "не удалось изменить конфиг моста"; exit 1; }
 echo "RELAY: $old -> $NEW"
-# SSH на BACKEND разрешён только с адреса RELAY: новому адресу правило добавляется заранее, прежнему удаляется после успешной смены
-ssh_ports() { sshd -T 2>/dev/null | awk '/^port / { print $2 }' | sort -un; }
-fw_active() { command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; }
-if fw_active; then for p in $(ssh_ports); do ufw allow from "$NEW" to any port "$p" proto tcp >/dev/null 2>&1 || true; done; fi
 sed -i "s/^RELAY_IP=.*/RELAY_IP=$NEW/" "$SC" 2>/dev/null || true
 systemctl restart chain-bridge
 ok=0
@@ -2414,11 +2410,7 @@ for _ in $(seq 1 40); do
   sleep 1
   if systemctl is-active --quiet chain-bridge && ss -tnH state established "( dst $NEW and dport = :443 )" 2>/dev/null | grep -q .; then ok=1; break; fi
 done
-if [ "$ok" -eq 1 ]; then
-  if fw_active && [ "$old" != "$NEW" ]; then for p in $(ssh_ports); do ufw --force delete allow from "$old" to any port "$p" proto tcp >/dev/null 2>&1 || true; done; fi
-  echo "готово: мост подключён к $NEW"; exit 0
-fi
-if fw_active && [ "$old" != "$NEW" ]; then for p in $(ssh_ports); do ufw --force delete allow from "$NEW" to any port "$p" proto tcp >/dev/null 2>&1 || true; done; fi
+if [ "$ok" -eq 1 ]; then echo "готово: мост подключён к $NEW"; exit 0; fi
 setip "$old" >/dev/null
 sed -i "s/^RELAY_IP=.*/RELAY_IP=$old/" "$SC" 2>/dev/null || true
 systemctl restart chain-bridge
@@ -2858,8 +2850,7 @@ echo "  Привести BACKEND к версии RELAY: на BACKEND выпол�
 exit 3
 __CHAIN_EOF_XRAY_COMPARE__
 
-  # BACKEND: firewall — входящие только SSH, и только с RELAY (и с JumpHost, если он указан). Прочие правила ufw не сбрасываются.
-  # Использование: ufw-backend.sh RELAY_IP [JUMP_IP]; ufw-backend.sh --open — вернуть SSH для всех адресов
+  # BACKEND: firewall — входящие только SSH, с любого адреса. Прочие правила ufw не сбрасываются.
   cat > "$D/ufw-backend.sh" <<'EOF'
 set -e
 ports=$( {
@@ -2872,17 +2863,7 @@ ports=$( {
 command -v ufw >/dev/null 2>&1 || { apt-get -o DPkg::Lock::Timeout=300 install -y ufw; }
 ufw default deny incoming >/dev/null
 ufw default allow outgoing >/dev/null
-if [ "${1:-}" = "--open" ]; then
-  for p in $ports; do ufw allow "$p/tcp"; done
-else
-  [[ "${1:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: ufw-backend.sh RELAY_IP [JUMP_IP] | --open" >&2; exit 1; }
-  for p in $ports; do
-    ufw --force delete allow "$p/tcp" >/dev/null 2>&1 || true   # общее разрешение SSH для всех адресов
-    for ip in "$@"; do
-      [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && ufw allow from "$ip" to any port "$p" proto tcp
-    done
-  done
-fi
+for p in $ports; do ufw allow "$p/tcp"; done
 ufw --force enable
 ufw status
 EOF

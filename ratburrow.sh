@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.61"
+RB_VERSION="4.62"
 NAME="RatBurrow"
 
 set -u
@@ -1043,18 +1043,6 @@ menu() {
 
 # ───────────────────────── скрипты установки: make_scripts в файле rb-deploy.sh (подключается load_parts) ─────────────────────────
 
-# После сужения SSH на BACKEND проверяется новое соединение с RELAY (не то, что уже открыто); если оно не открывается, SSH возвращается для всех адресов
-backend_ssh_recheck() {
-  local px=()
-  [ -z "$JUMP_IP" ] || px=(-o "ProxyCommand=$(jump_proxy)")
-  if ssh -i "$KEY_FILE" -p "$BACKEND_PORT" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o BatchMode=yes "${px[@]}" "root@$BACKEND_IP" true >>"$LOG" 2>&1; then
-    ok "SSH на BACKEND: доступ с RELAY работает, остальные адреса закрыты"
-  else
-    warn "новое SSH-соединение с RELAY не открылось: возвращаю SSH на BACKEND для всех адресов"
-    rscript "$TMPD/ufw-backend.sh" --open >>"$LOG" 2>&1 || warn "не удалось вернуть SSH для всех адресов (см. лог)"
-  fi
-}
-
 # ───────────────────────── RELAY: локальные помощники ─────────────────────────
 lscript() { local f="$1"; shift; bash -s -- "$@" < "$f"; }   # запуск скрипта на ЭТОМ сервере
 
@@ -1732,12 +1720,7 @@ run_install() {  # run_install [reinstall] — reinstall: канал уже на
 
   # [12] firewall BACKEND и итог
   section "BACKEND: firewall и итог"
-  if [ "${LOCAL_BACKEND:-0}" = 1 ]; then
-    step_run -q "ufw: SSH сохранён, все остальные входящие закрыты" rscript "$TMPD/ufw-backend.sh" --open || warn "firewall BACKEND не настроен (см. лог)"
-  else
-    step_run -q "ufw: входящие закрыты, SSH только с RELAY${JUMP_IP:+ и JumpHost}" rscript "$TMPD/ufw-backend.sh" "$RELAY_IP" ${JUMP_IP:+"$JUMP_IP"} || warn "firewall BACKEND не настроен (см. лог)"
-    backend_ssh_recheck
-  fi
+  step_run -q "ufw: SSH сохранён, все остальные входящие закрыты" rscript "$TMPD/ufw-backend.sh" || warn "firewall BACKEND не настроен (см. лог)"
   if [ $CHECK_FAIL -eq 1 ]; then write_marker "check-failed"; else write_marker "done"; fi
   ok "настройки сохранены: $CONF_FILE, метка установки: $MARKER_FILE"
 
