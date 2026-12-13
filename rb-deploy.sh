@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.28"
+RB_PART_VERSION="4.52"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -9,6 +9,253 @@ make_scripts() {
   local D="$TMPD"
 
   # Генератор Honeypot вынесен в отдельный файл rb-honeypot.sh (репозиторий): скачивается в момент, когда нужен (honeypot_fetch)
+
+  # «Живой» сайт: дополнения nginx и chain-site-refresh с публикацией записей блога (ставятся при установке и при обновлении)
+  cat > "$D/site-nginx.py" <<'PYEOF'
+#!/usr/bin/env python3
+# nginx для «живого» сайта: кэш и сжатие статики, форма, вход в портал, журнал только для страниц сайта.
+# Подключается одной строкой include в конфиг сайта; секретные пути и панель не затрагиваются. При ошибке nginx -t возвращается прежнее состояние.
+import os, re, shutil, subprocess, sys
+
+CONF = os.environ.get("RB_NGINX_CONF", "/etc/nginx/sites-available/xpn.conf")
+SNIP = os.environ.get("RB_NGINX_SNIPPET", "/etc/nginx/snippets/chain-site-extras.conf")
+RELOAD = os.environ.get("RB_NGINX_RELOAD", "systemctl reload nginx").split()
+TEST = os.environ.get("RB_NGINX_TEST", "nginx -t").split()
+LOG = "/var/log/nginx/site-access.log"
+INC = "    include %s;\n" % SNIP
+
+SNIPPET = """# Управляется скриптом установки: файл перезаписывается при обновлении.
+location ~* \\.(?:css|js|png|jpe?g|webp|gif|svg|ico|woff2?|webmanifest)$ {
+    if ($uri ~ "/\\.") { return 404; }
+    expires 30d;
+    gzip on; gzip_vary on; gzip_min_length 512;
+    gzip_types text/css application/javascript image/svg+xml application/manifest+json;
+    access_log LOG;
+    limit_req zone=chain_site burst=60 nodelay;
+    try_files $uri =404;
+}
+location ~* \\.(?:html?|xml|txt)$ {
+    if ($uri ~ "/\\.") { return 404; }
+    gzip on; gzip_vary on; gzip_min_length 512;
+    gzip_types text/plain application/xml application/rss+xml;
+    access_log LOG;
+    limit_req zone=chain_site burst=30 nodelay;
+    try_files $uri =404;
+}
+location ~ /$ {
+    if ($uri ~ "/\\.") { return 404; }
+    gzip on; gzip_vary on; gzip_min_length 512;
+    access_log LOG;
+    limit_req zone=chain_site burst=30 nodelay;
+    try_files $uri/index.html =404;
+}
+location = /contact/send {
+    limit_req zone=chain_site burst=5 nodelay;
+    access_log LOG;
+    if ($request_method != POST) { return 302 /#contact; }
+    error_page 405 =200 /sent.html;
+    try_files /sent.html =404;
+}
+location = /portal/auth {
+    limit_req zone=chain_site burst=5 nodelay;
+    access_log LOG;
+    if ($request_method != POST) { return 302 /portal/; }
+    error_page 405 =401 /portal/denied.html;
+    try_files /portal/denied.html =404;
+}
+""".replace("LOG", LOG)
+
+
+def run(cmd):
+    return subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main():
+    try:
+        conf = open(CONF, encoding="utf-8").read()
+    except OSError:
+        sys.exit("конфиг сайта не найден: " + CONF)
+    old_snip = open(SNIP, encoding="utf-8").read() if os.path.exists(SNIP) else None
+    os.makedirs(os.path.dirname(SNIP), exist_ok=True)
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    open(SNIP, "w", encoding="utf-8").write(SNIPPET)
+    new = conf
+    if SNIP not in conf:
+        m = re.search(r"^[ \t]*location ~ /\\\.\(\?!well-known\)", conf, re.M)
+        if m is None:
+            ms = list(re.finditer(r"^[ \t]*location / \{", conf, re.M))
+            m = ms[-1] if ms else None
+        if m is None:
+            sys.exit("не найдено место для include в конфиге сайта")
+        new = conf[:m.start()] + INC + conf[m.start():]
+    if new != conf:
+        shutil.copyfile(CONF, CONF + ".bak-site")
+        open(CONF, "w", encoding="utf-8").write(new)
+    if run(TEST) != 0:
+        open(CONF, "w", encoding="utf-8").write(conf)
+        if old_snip is None:
+            os.remove(SNIP)
+        else:
+            open(SNIP, "w", encoding="utf-8").write(old_snip)
+        sys.exit("nginx -t не прошёл, прежняя конфигурация возвращена")
+    if run(RELOAD) != 0:
+        sys.exit("не удалось перезагрузить nginx")
+    print("nginx: дополнения сайта применены")
+
+
+main()
+PYEOF
+  cat > "$D/site-refresh.py" <<'PYEOF'
+#!/usr/bin/env python3
+# Обновляет содержимое «живых» эндпоинтов сайта; набор путей выбран при установке (/etc/chain-site.endpoints), запускается таймером
+import datetime, json, os, random, re, sys
+try:
+    domain = open("/etc/chain-site.domain").read().strip()
+    eps = json.load(open("/etc/chain-site.endpoints"))
+except (OSError, ValueError):
+    sys.exit(0)
+root = "/var/www/honeypot/" + domain
+if not os.path.isdir(root):
+    sys.exit(0)
+import subprocess
+engine = root + "/.site/site.py"
+if len(sys.argv) > 1 and sys.argv[1] == "warm":   # обращения к собственному сайту (по таймеру, нерегулярно)
+    if os.path.isfile(engine):
+        subprocess.call(["python3", engine, "warm", root], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+    sys.exit(0)
+name = domain.split(".")[0].capitalize()
+try:
+    t = re.search(r"<title>(.*?)</title>", open(root + "/index.html", encoding="utf-8").read(), re.S | re.I)
+    if t:
+        name = re.split(r"\s+[—|–-]\s+", t.group(1).strip())[0] or name
+except OSError:
+    pass
+now = datetime.datetime.now(datetime.timezone.utc)
+day = random.Random(now.strftime("%Y%m%d") + domain)
+minute = random.Random(now.strftime("%Y%m%d%H") + str(now.minute // 5) + domain)
+comps = [("Web application", 99.98), ("API", 99.96), ("Authentication", 99.99), ("Background jobs", 99.94)]
+rows = [(c, u, minute.randint(38, 140)) for c, u in comps]
+bars = "".join('<i class="%s"></i>' % ("w" if day.random() < 0.03 else "g") for _ in range(90))
+html = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%(n)s — System status</title><style>body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1b1f24}
+main{max-width:720px;margin:40px auto;padding:0 20px}h1{font-size:24px;margin:0 0 4px}.ok{color:#1a7f37;font-weight:600}
+.card{background:#fff;border:1px solid #e3e6ea;border-radius:10px;padding:6px 18px;margin:18px 0}
+.r{display:flex;justify-content:space-between;padding:12px 0;border-bottom:1px solid #eef0f2}.r:last-child{border:0}.s{color:#6a737d;font-size:14px}
+.b{display:flex;gap:2px;height:30px;margin-top:10px}.b i{flex:1;border-radius:2px}.g{background:#2da44e}.w{background:#d4a72c}
+small{color:#6a737d}</style></head><body><main><h1>%(n)s Status</h1><div class="ok">All systems operational</div>
+<div class="card">%(rows)s</div><div class="card"><div class="r"><span>Uptime — last 90 days</span><span class="s">99.97%%</span></div>
+<div class="b">%(bars)s</div><p><small>Updated %(t)s UTC</small></p></div></main></body></html>
+""" % {"n": name, "t": now.strftime("%Y-%m-%d %H:%M"), "bars": bars,
+       "rows": "".join('<div class="r"><span>%s</span><span class="s">%.2f%% · %d ms</span></div>' % (c, u, ms) for c, u, ms in rows)}
+site = random.Random(domain)   # значения, стабильные для этого сайта
+svc = domain.split(".")[0]
+ver = "%d.%d.%d" % (site.randint(1, 4), site.randint(0, 19), site.randint(0, 9))
+build = "%07x" % site.getrandbits(28)
+start = datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(days=site.randint(0, 400))
+up = int((now - start).total_seconds())
+ts = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+expires = (now + datetime.timedelta(days=365)).strftime("%Y-%m-%dT00:00:00.000Z")
+bodies = {
+    # Health
+    "health_json": json.dumps({
+        "status": "ok",
+        "service": svc,
+        "version": ver,
+        "uptime_seconds": up,
+        "timestamp": ts
+    }),
+
+    # Status
+    "status_json": json.dumps({
+        "status": "operational",
+        "components": [
+            {"name": c, "status": "operational", "latency_ms": ms}
+            for c, u, ms in rows
+        ],
+        "updated_at": ts
+    }),
+
+    # Ping
+    "ping_json": json.dumps({
+        "pong": True,
+        "time": int(now.timestamp())
+    }),
+
+    # Version
+    "version_json": json.dumps({
+        "name": svc,
+        "version": ver,
+        "build": build
+    }),
+
+    # Ready
+    "ready_json": json.dumps({
+        "ready": True
+    }),
+
+    # Info
+    "info_json": json.dumps({
+        "service": svc,
+        "version": ver,
+        "build": build,
+        "status": "operational",
+        "components": len(rows),
+        "updated_at": ts
+    }),
+
+    # Uptime
+    "uptime_json": json.dumps({
+        "service": svc,
+        "uptime_seconds": up,
+        "started_at": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": ts
+    }),
+
+    # Prometheus metrics
+    "metrics_text": "\n".join(
+        [
+            "# HELP process_uptime_seconds Process uptime in seconds",
+            "# TYPE process_uptime_seconds gauge",
+            "process_uptime_seconds %d" % up,
+            "# HELP service_component_latency_ms Component response latency",
+            "# TYPE service_component_latency_ms gauge",
+        ] + [
+            'service_component_latency_ms{component="%s"} %d' %
+            (c.lower().replace(" ", "_"), ms)
+            for c, u, ms in rows
+        ]
+    ) + "\n",
+
+    # Text responses
+    "text_ok": "OK\n",
+    "text_pong": "pong\n",
+
+    # Standard files
+    "robots": "User-agent: *\nDisallow: /api/\nDisallow: /admin/\n",
+
+    "security": (
+        "Contact: mailto:security@%s\n"
+        "Expires: %s\n"
+        "Preferred-Languages: en\n"
+    ) % (domain, expires),
+
+    # HTML status page
+    "status_html": html,
+}
+os.makedirs(root + "/.ep", exist_ok=True)
+for e in eps:
+    body = bodies.get(e.get("kind"))
+    if body is None or not re.fullmatch(r"[0-9a-f]{12}", str(e.get("id", ""))):
+        continue
+    fn = root + "/.ep/" + e["id"]
+    open(fn + ".tmp", "w", encoding="utf-8").write(body)
+    os.replace(fn + ".tmp", fn)
+
+# записи блога, список, лента, карта сайта, год в подвале: движок лежит в каталоге сайта и сам решает, есть ли что публиковать
+if os.path.isfile(engine):
+    subprocess.call(["python3", engine, "publish", root], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+
+PYEOF
 
   # RELAY: пакеты (обновление системы делает пункт «Подготовить сервер»)
   cat > "$D/relay-pkgs.sh" <<'EOF'
@@ -1411,7 +1658,7 @@ PYEOF
   # BACKEND: мост Xray (обратный туннель к RELAY)
   cat > "$D/bridge-install.sh" <<'EOF'
 set -Eeuo pipefail
-RELAY="$1"; DOMAIN="$2"; TPATH="$3"; TUUID="$4"; VPATH="${5:-}"; TOBFS="${6:-0}"; XRAYV="${7:-}"
+RELAY="$1"; DOMAIN="$2"; TPATH="$3"; TUUID="$4"; VPATH="${5:-}"; TOBFS="${6:-0}"; XRAYV="${7:-}"; TCONN="${8:-8}"; TROT="${9:-}"
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 case "$(uname -m)" in
   x86_64 | amd64) ARCH=64 ;;
@@ -1435,9 +1682,18 @@ unzip -oq "$tmp/x.zip" xray -d "$tmp"
 install -m 755 "$tmp/xray" /usr/local/bin/chain-xray
 id chainbridge >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin chainbridge
 mkdir -p /etc/chain-bridge
-python3 - "$RELAY" "$DOMAIN" "$TPATH" "$TUUID" "$TOBFS" <<'PY'
+python3 - "$RELAY" "$DOMAIN" "$TPATH" "$TUUID" "$TOBFS" "$TCONN" "$TROT" <<'PY'
 import json, re, subprocess, sys
-relay, domain, tpath, tuuid, tobfs = sys.argv[1:6]
+relay, domain, tpath, tuuid, tobfs, tconn, trot = sys.argv[1:8]
+# xmux моста: keepalive и лимит TCP-соединений. Без maxConnections Xray открывает соединения по числу параллельных потоков (их набегало 20 и более),
+# а на одном ядре и пути с потерями много малозагруженных соединений хуже нескольких «прогретых»; 0 — не ограничивать
+bridge_xmux = {"hKeepAlivePeriod": 15}
+if tconn.isdigit() and int(tconn) > 0: bridge_xmux["maxConnections"] = int(tconn)
+# срок жизни соединения моста: по его истечении соединению не назначаются новые запросы, а закрывается оно после последнего идущего
+# (идущие загрузки не обрываются); случайный срок из диапазона убирает ровный ритм. Без этого поля при заданных maxConnections/hKeepAlivePeriod
+# соединения моста живут бессрочно. Пустое значение или 0 — не задавать
+if trot and trot != "0":
+    bridge_xmux["hMaxReusableSecs"] = int(trot) if trot.isdigit() else trot
 cfg = {
     "log": {"loglevel": "warning", "access": "none"},
     "outbounds": [
@@ -1447,7 +1703,7 @@ cfg = {
                             "tlsSettings": {"serverName": domain, "fingerprint": "chrome", "alpn": ["h2"]},
                             "xhttpSettings": {"host": domain, "path": "/" + tpath + "/", "mode": "stream-up", "xPaddingBytes": "100-1000",
                                             # keepalive HTTP/2 (PING раз в ~15 с): без него молча умершее соединение мост замечает только через минуты
-                                            "xmux": {"hKeepAlivePeriod": 15}}}},
+                                            "xmux": bridge_xmux}}},
         # ВАЖНО: без явных finalRules Xray блокирует весь трафик reverse-моста (vless-reverse) на 30–90 с.
         # geoip:private не используем — ему нужен geoip.dat, а на BACKEND ставится только бинарник xray.
         {"tag": "direct", "protocol": "freedom",
@@ -1660,7 +1916,11 @@ if [ "$conns" -ge 1 ] && { [ "${CHAIN_HEALTH_FORCE_E2E:-0}" = 1 ] || [ $((now - 
   e2e_ts=$now
   if [ "$e2e" = fail ]; then
     ef=$((ef + 1))
-    inc "цепочка" "сквозная проверка не прошла" "запрос клиент → nginx → мост → интернет не получил ответа"
+    # состояние на момент сбоя: по нему потом видно, где порвалось (мост, служба, нагрузка, сеть до BACKEND)
+    fctx="соединений моста: ${conns}; nginx: $(systemctl is-active nginx 2>&1 | head -n1); x-ui: $(systemctl is-active x-ui 2>&1 | head -n1); нагрузка: $(cut -d' ' -f1 /proc/loadavg 2>/dev/null); свободно ОЗУ: $(awk '/MemAvailable/ { printf "%d МБ", $2 / 1024 }' /proc/meminfo 2>/dev/null)"
+    fbip=$(sed -n 's/^BACKEND_IP=//p' /root/.chain-setup.conf 2>/dev/null | head -n1)
+    if [ -n "$fbip" ]; then fping=$(ping -c 2 -W 1 -q "$fbip" 2>/dev/null | sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' | head -n1); fctx="$fctx; ping BACKEND: потери ${fping:-нет ответа}%"; fi
+    inc "цепочка" "сквозная проверка не прошла" "запрос клиент → nginx → мост → интернет не получил ответа; на момент сбоя — $fctx"
   elif [ "$e2e" = ok ]; then
     [ "$ef" -ge 1 ] && inc --ok "цепочка" "сквозная проверка проходит"
     ef=0
@@ -1903,14 +2163,24 @@ set -Eeuo pipefail
 CF=/etc/chain-bridge/config.json
 [ -f "$CF" ] && [ -f /etc/chain-bridge/sync.conf ] && [ -x /usr/local/bin/chain-xray ] || { echo "мост chain-bridge не установлен" >&2; exit 1; }
 NEW="${CF%.json}.next.json"   # Xray определяет формат по расширению: временный файл тоже *.json
-changed=$(python3 - "$CF" "$NEW" <<'PY'
+changed=$(python3 - "$CF" "$NEW" "${1:-0}" "${2:-}" <<'PY'
 import json, re, subprocess, sys
 f = sys.argv[1]
+tc = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 0
+trot = sys.argv[4] if len(sys.argv) > 4 else ""
 c = json.load(open(f))
 changed = 0
 xm = c["outbounds"][0]["streamSettings"]["xhttpSettings"].setdefault("xmux", {})
 if "hKeepAlivePeriod" not in xm:
     xm["hKeepAlivePeriod"] = 15
+    changed = 1
+# лимит соединений моста: своё значение (в том числе заданное руками) не перезаписывается
+if tc > 0 and "maxConnections" not in xm:
+    xm["maxConnections"] = tc
+    changed = 1
+# срок жизни соединения моста (случайный из диапазона); своё значение, в том числе заданное руками, не перезаписывается
+if trot and trot != "0" and "hMaxReusableSecs" not in xm:
+    xm["hMaxReusableSecs"] = int(trot) if trot.isdigit() else trot
     changed = 1
 # свои публичные адреса BACKEND — в список запретов выхода (через туннель нельзя обращаться к самому серверу по его внешнему IP)
 own = []
@@ -1934,7 +2204,17 @@ PY
 )
 if [ "$changed" = 1 ]; then
   chown --reference="$CF" "$NEW"; chmod --reference="$CF" "$NEW"
-  if /usr/local/bin/chain-xray run -test -c "$NEW" >/dev/null 2>&1; then mv -f "$NEW" "$CF"; else rm -f "$NEW"; echo "обновлённый конфиг моста не прошёл проверку Xray" >&2; exit 1; fi
+  if /usr/local/bin/chain-xray run -test -c "$NEW" >/dev/null 2>&1; then
+    cp -f "$CF" "$CF.prev"; mv -f "$NEW" "$CF"
+    # новый конфиг применяется перезапуском моста; если мост не поднялся и не подключился к RELAY, возвращается прежний
+    systemctl restart chain-bridge 2>/dev/null || true
+    sleep 6
+    if ! systemctl is-active --quiet chain-bridge || ! ss -tnH state established '( dport = :443 )' 2>/dev/null | grep -q .; then
+      mv -f "$CF.prev" "$CF"; systemctl restart chain-bridge 2>/dev/null || true
+      echo "мост не подключился с новыми параметрами соединений: возвращён прежний конфиг" >&2; exit 1
+    fi
+    rm -f "$CF.prev"
+  else rm -f "$NEW"; echo "обновлённый конфиг моста не прошёл проверку Xray" >&2; exit 1; fi
 fi
 mkdir -p /var/lib/chain-bridge/watchdog
 cat > /usr/local/bin/chain-watchdog <<'EOT_WD'
@@ -2181,13 +2461,19 @@ case "$(uname -m)" in x86_64 | amd64) ARCH=64 ;; aarch64 | arm64) ARCH=arm64-v8a
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 URL="https://github.com/XTLS/Xray-core/releases/download/v$target/Xray-linux-$ARCH.zip"
 if ! curl -fsSL --retry 3 --max-time 300 -o "$tmp/x.zip" "$URL" || ! curl -fsSL --retry 3 --max-time 60 -o "$tmp/x.dgst" "$URL.dgst"; then
-  log "версия $target недоступна на GitHub — пропуск"; inc "обновление Xray" "версия $target не скачана" "GitHub не отдал файл или нет связи"; exit 1
+  log "версия $target недоступна на GitHub — пропуск, BACKEND не менялся"; inc "обновление Xray" "версия $target не скачана" "GitHub не отдал файл или нет связи; BACKEND остался на ${cur:-?}"; exit 2
 fi
 want=$(sed -n 's/^SHA2-256= *//p' "$tmp/x.dgst" | head -n1 | tr -d '[:space:]')
 have=$(sha256sum "$tmp/x.zip" | awk '{ print $1 }')
-[ -n "$want" ] && [ "$want" = "$have" ] || { log "контрольная сумма $target не совпала — отмена"; inc "обновление Xray" "контрольная сумма $target не совпала" "обновление отменено"; exit 1; }
-unzip -oq "$tmp/x.zip" xray -d "$tmp" || { log "не удалось распаковать $target"; exit 1; }
-"$tmp/xray" run -test -c /etc/chain-bridge/config.json >/dev/null 2>&1 || { log "конфиг моста не проходит проверку версией $target — отмена"; inc "обновление Xray" "версия $target не приняла конфиг моста" "обновление отменено"; exit 1; }
+[ -n "$want" ] && [ "$want" = "$have" ] || { log "контрольная сумма $target не совпала — отмена, BACKEND не менялся"; inc "обновление Xray" "контрольная сумма $target не совпала" "обновление отменено; BACKEND остался на ${cur:-?}"; exit 2; }
+unzip -oq "$tmp/x.zip" xray -d "$tmp" || { log "не удалось распаковать $target, BACKEND не менялся"; exit 2; }
+# проверка конфига моста новой версией: ответ Xray сохраняется в журнал, чтобы причина была видна
+terr=$("$tmp/xray" run -test -c /etc/chain-bridge/config.json 2>&1) || {
+  terr=$(printf '%s' "$terr" | tail -n 3 | tr '\n' ' ' | cut -c1-300)
+  log "конфиг моста не проходит проверку версией $target (${terr}) — отмена, BACKEND не менялся"
+  inc "обновление Xray" "версия $target не приняла конфиг моста" "BACKEND остался на ${cur:-?}; ответ Xray: ${terr}"
+  exit 2
+}
 cp -f "$BIN" "$BIN.prev"
 install -m 755 "$tmp/xray" "$BIN.new" && mv -f "$BIN.new" "$BIN"
 mark_xray "$target"
@@ -2358,6 +2644,51 @@ con.commit()
 print("изменено: " + ", ".join(changed) + " (нужен перезапуск x-ui)")
 sys.exit(0)
 __CHAIN_EOF_RELAY_HARDEN_PY__
+
+  cat > "$D/relay-tunnel-verify.py" <<'__CHAIN_EOF_RELAY_TUNNEL_VERIFY_PY__'
+#!/usr/bin/env python3
+# Клиент туннеля в базе 3x-ui должен нести поле reverse {tag: r-tunnel}. После ручного обновления панели оно может пропасть:
+# мост подключается, а интернета нет (трафик пользователей некуда направлять). Скрипт проверяет поле и при необходимости возвращает его.
+# Перед правкой делает копию базы. Код возврата: 0 — в порядке или исправлено, 1 — ошибка.
+import json, os, shutil, sqlite3, sys, time
+
+DB = os.environ.get("CHAIN_XUI_DB", "/etc/x-ui/x-ui.db")
+if not os.path.exists(DB):
+    print("база 3x-ui не найдена: %s" % DB)
+    sys.exit(1)
+con = sqlite3.connect(DB, timeout=30)
+cols = [r[1] for r in con.execute("pragma table_info(inbounds)")]
+sel = "select id, remark, tag, settings from inbounds" if "tag" in cols else "select id, remark, '', settings from inbounds"
+fixed, seen = [], 0
+for iid, remark, tag, st in con.execute(sel).fetchall():
+    if "TUNNEL" not in ((remark or ""), (tag or "")):
+        continue
+    seen += 1
+    try:
+        settings = json.loads(st)
+    except Exception as e:
+        print("настройки инбаунда TUNNEL не разобраны: %s" % e)
+        sys.exit(1)
+    changed = False
+    for c in settings.get("clients", []):
+        rv = c.get("reverse")
+        if not (isinstance(rv, dict) and rv.get("tag")):
+            c["reverse"] = {"tag": "r-tunnel"}
+            changed = True
+    if changed:
+        shutil.copy2(DB, "%s.bak-%s" % (DB, time.strftime("%Y%m%d-%H%M%S")))
+        con.execute("update inbounds set settings=? where id=?", (json.dumps(settings, ensure_ascii=False), iid))
+        con.commit()
+        fixed.append(iid)
+if not seen:
+    print("инбаунд TUNNEL в базе не найден")
+    sys.exit(1)
+if fixed:
+    print("у клиента туннеля восстановлено поле reverse (r-tunnel): нужен перезапуск x-ui")
+else:
+    print("клиент туннеля в порядке: reverse r-tunnel на месте")
+sys.exit(0)
+__CHAIN_EOF_RELAY_TUNNEL_VERIFY_PY__
 
   cat > "$D/failclosed.py" <<'__CHAIN_EOF_FAILCLOSED_PY__'
 #!/usr/bin/env python3
