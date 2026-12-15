@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.68"
+RB_VERSION="4.69"
 NAME="RatBurrow"
 
 set -u
@@ -928,6 +928,7 @@ print_service_commands() {
     echo "     chain-test                   сквозная проверка: клиент → туннель → BACKEND → интернет (показывает выходной IP)"
     echo "     chain-health --show          мост, сквозная проверка, нагрузка, последние сбои (обновляется раз в 30 с)"
     echo "     chain-health --release       снять ограничение скорости (регулятор нагрузки)"
+    echo "     chain-health --flows [с]     скорость и состояние живых потоков (запускать во время загрузки)"
     echo "     chain-incident --show [N]    журнал сбоев /var/log/chain-incidents.log: что упало и почему"
     echo "     chain-failclosed             проверка: без моста RELAY не выпускает трафик пользователей в интернет"
     echo "     chain-certcheck              срок сертификата и пробное продление (то же делает таймер раз в неделю)"
