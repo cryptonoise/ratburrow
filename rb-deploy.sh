@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.69"
+RB_PART_VERSION="4.70"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -1377,7 +1377,13 @@ def stream(path, ext=None, obfs=False, xmux=False, mode=None):
         # поэтому параллельные загрузки (несколько файлов сразу) идут быстрее при 4 соединениях, чем при 2
         # hKeepAlivePeriod: через столько секунд клиент проверяет «зависшее» соединение (+15 с ожидания ответа),
         # то есть это и есть время до восстановления после обрыва: не увеличивать
-        xh["xmux"] = {"maxConnections": int(os.environ.get("XMUX_CONNECTIONS", "4")), "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 20}
+        # Xray выбирает соединение для новой сессии из закреплённого пула случайно, не глядя на нагрузку: две тяжёлые загрузки с вероятностью 1/N делят одно TCP-соединение
+        # (общее окно перегрузки, потери одной тормозят обе). XMUX_MODE=isolate: maxConcurrency 1 — каждая одновременная сессия получает своё соединение, пул растёт
+        # по числу параллельных потоков и за 5–15 минут простоя сжимается (hMaxReusableSecs короткий). Цена — больше одновременных соединений под нагрузкой
+        if os.environ.get("XMUX_MODE", "fixed") == "isolate":
+            xh["xmux"] = {"maxConcurrency": 1, "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "300-900", "hKeepAlivePeriod": 20}
+        else:
+            xh["xmux"] = {"maxConnections": int(os.environ.get("XMUX_CONNECTIONS", "4")), "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 20}
     s = {"network": "xhttp", "security": "none", "xhttpSettings": xh}
     if ext:
         s["externalProxy"] = ext
@@ -1693,7 +1699,6 @@ cat > /usr/local/bin/chain-health <<'EOT_H'
 # перезапуск моста откладывается. Скорость пользователя от загрузки ЦПУ не зависит: исходящая скорость ограничивается (fq maxrate на основном интерфейсе)
 # только при угрозе самой службе (ОЗУ почти кончилась или процессор не успевает даже служебные задачи), мягко, не дольше GOV_MAX_SECS подряд, потом пауза.
 #   chain-health --release  снять ограничение скорости вручную
-#   chain-health --flows [с]  скорость и состояние живых потоков (запускать во время загрузки)
 H=${CHAIN_HEALTH_FILE:-/var/lib/chain/health}
 ST=${CHAIN_HEALTH_STATE:-/var/lib/chain/state}
 MET=${CHAIN_HEALTH_METRICS:-/var/lib/chain/metrics}
@@ -1737,39 +1742,6 @@ if [ "${1:-}" = "--show" ]; then
     echo "Xray:         ▲ версии различаются: RELAY $xv, BACKEND $pv$pd; выберите «Обновить Xray» в меню скрипта"
   fi
   if [ -s /var/log/chain-incidents.log ]; then echo "сбои (3 последних, всё: chain-incident --show):"; tail -n 3 /var/log/chain-incidents.log | sed 's/^/  /'; else echo "сбои:         записей нет"; fi
-  exit 0
-fi
-if [ "${1:-}" = "--flows" ]; then
-  # живые потоки на порту 443 за N секунд (по умолчанию 5): скорость в обе стороны и признаки, где упирается передача. Запускать во время загрузки двух файлов
-  python3 - "${2:-5}" <<'PYFL'
-import re, subprocess, sys, time
-n = max(2, min(60, int(sys.argv[1]) if sys.argv[1].isdigit() else 5))
-def snap():
-    out = subprocess.run(["ss", "-tniH", "state", "established", "( sport = :443 )"], capture_output=True, text=True).stdout.splitlines()
-    res, key = {}, None
-    for ln in out:
-        if ln[:1] not in (" ", "\t"):
-            f = ln.split()
-            key = (f[-2], f[-1]) if len(f) >= 2 else None
-        elif key:
-            g = lambda r: (re.search(r, ln) or [None, None])[1]
-            res[key] = dict(rx=int(g(r"bytes_received:(\d+)") or 0), tx=int(g(r"bytes_sent:(\d+)") or 0), rtt=g(r"rtt:([\d.]+)"), cwnd=g(r"cwnd:(\d+)"),
-                            retr=g(r"retrans:\d+/(\d+)") or "0", rw=g(r"rwnd_limited:\d+ms\(([\d.]+)%\)") or "0", sb=g(r"sndbuf_limited:\d+ms\(([\d.]+)%\)") or "0")
-    return res
-a = snap(); t0 = time.time(); time.sleep(n); b = snap(); dt = time.time() - t0
-rows = []
-for k, v in b.items():
-    o = a.get(k)
-    if not o: continue
-    rin = (v["rx"] - o["rx"]) * 8 / dt / 1e6; rout = (v["tx"] - o["tx"]) * 8 / dt / 1e6
-    if rin >= 0.05 or rout >= 0.05: rows.append((rin + rout, k[1], rin, rout, v))
-rows.sort(reverse=True)
-print("потоки порта 443 за %d с (вход = от пира к RELAY, выход = от RELAY к пиру); пир с 8 одинаковыми адресами — мост к BACKEND" % n)
-print("%-24s %8s %8s %8s %6s %7s %7s %7s" % ("пир", "вход", "выход", "rtt мс", "cwnd", "retrans", "rwnd %", "sndbuf %"))
-for _, peer, rin, rout, v in rows[:20]:
-    print("%-24s %8.2f %8.2f %8s %6s %7s %7s %7s" % (peer[-24:], rin, rout, v["rtt"] or "-", v["cwnd"] or "-", v["retr"], v["rw"], v["sb"]))
-if not rows: print("активных потоков нет: запускай во время загрузки")
-PYFL
   exit 0
 fi
 if [ "${1:-}" = "--release" ]; then
