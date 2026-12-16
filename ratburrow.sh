@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.72"
+RB_VERSION="4.68"
 NAME="RatBurrow"
 
 set -u
@@ -29,9 +29,6 @@ XMUX_BAD=""
 case "$XMUX_CONNECTIONS" in ''|*[!0-9]*) XMUX_BAD="$XMUX_CONNECTIONS"; XMUX_CONNECTIONS=4 ;; esac
 if [ "$XMUX_CONNECTIONS" -lt 1 ] || [ "$XMUX_CONNECTIONS" -gt 16 ]; then XMUX_BAD="$XMUX_CONNECTIONS"; XMUX_CONNECTIONS=4; fi
 export XMUX_CONNECTIONS
-XMUX_MODE="${XMUX_MODE:-fixed}"   # fixed (по умолчанию) — закреплённый пул из XMUX_CONNECTIONS соединений, меньше всего заметен; isolate (экспериментальный) — каждая одновременная загрузка получает своё соединение, пул растёт по числу потоков и сжимается в простое: параллельные загрузки не мешают друг другу, но под нагрузкой соединений больше, а это заметнее для фильтрации. XMUX_MODE=isolate bash ratburrow.sh
-case "$XMUX_MODE" in fixed|isolate) ;; *) XMUX_BAD_MODE="$XMUX_MODE"; XMUX_MODE=fixed ;; esac
-export XMUX_MODE
 TUNNEL_CONNECTIONS="${TUNNEL_CONNECTIONS:-8}"   # лимит TCP-соединений моста BACKEND → RELAY (xmux maxConnections моста): 2-16; 0 — не ограничивать (тогда Xray открывает соединения по числу параллельных потоков, их набегало 20+). Это не XMUX_CONNECTIONS: тот относится к соединениям клиентов с RELAY
 TUNNEL_BAD=""
 case "$TUNNEL_CONNECTIONS" in ''|*[!0-9]*) TUNNEL_BAD="$TUNNEL_CONNECTIONS"; TUNNEL_CONNECTIONS=8 ;; esac
@@ -930,7 +927,6 @@ print_service_commands() {
     echo "     chain-status                 состояние цепочки: nginx, 3x-ui, подключён ли мост, сертификат, проба сайта"
     echo "     chain-test                   сквозная проверка: клиент → туннель → BACKEND → интернет (показывает выходной IP)"
     echo "     chain-health --show          мост, сквозная проверка, нагрузка, последние сбои (обновляется раз в 30 с)"
-    echo "     chain-health --release       снять ограничение скорости (регулятор нагрузки)"
     echo "     chain-incident --show [N]    журнал сбоев /var/log/chain-incidents.log: что упало и почему"
     echo "     chain-failclosed             проверка: без моста RELAY не выпускает трафик пользователей в интернет"
     echo "     chain-certcheck              срок сертификата и пробное продление (то же делает таймер раз в неделю)"
@@ -2320,8 +2316,6 @@ main() {
   preflight
   load_parts
   [ -z "$XMUX_BAD" ] || warn "XMUX_CONNECTIONS=$XMUX_BAD вне диапазона 1-16: использую 4"
-  [ -z "${XMUX_BAD_MODE:-}" ] || warn "XMUX_MODE=$XMUX_BAD_MODE неизвестен (fixed или isolate): использую fixed"
-  [ "$XMUX_MODE" != isolate ] || info "XMUX_MODE=isolate: у клиентов каждая одновременная сессия идёт в своём соединении (под нагрузкой соединений к RELAY больше обычного)"
   [ -z "$TUNNEL_BAD" ] || warn "TUNNEL_CONNECTIONS=$TUNNEL_BAD вне диапазона 0 или 2-16: использую 8"
   [ -z "$TUNNEL_ROT_BAD" ] || warn "TUNNEL_ROTATE=$TUNNEL_ROT_BAD неверно (нужно 0, число или А-Б в секундах: от 60 до 3300): использую 1200-3000"
   refresh_marker_status
