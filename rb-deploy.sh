@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.71"
+RB_PART_VERSION="4.72"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -1380,7 +1380,7 @@ def stream(path, ext=None, obfs=False, xmux=False, mode=None):
         # Xray выбирает соединение для новой сессии из закреплённого пула случайно, не глядя на нагрузку: две тяжёлые загрузки с вероятностью 1/N делят одно TCP-соединение
         # (общее окно перегрузки, потери одной тормозят обе). XMUX_MODE=isolate: maxConcurrency 1 — каждая одновременная сессия получает своё соединение, пул растёт
         # по числу параллельных потоков и за 5–15 минут простоя сжимается (hMaxReusableSecs короткий). Цена — больше одновременных соединений под нагрузкой
-        if os.environ.get("XMUX_MODE", "isolate") == "isolate":
+        if os.environ.get("XMUX_MODE", "fixed") == "isolate":
             xh["xmux"] = {"maxConcurrency": 1, "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "300-900", "hKeepAlivePeriod": 20}
         else:
             xh["xmux"] = {"maxConnections": int(os.environ.get("XMUX_CONNECTIONS", "4")), "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000", "hKeepAlivePeriod": 20}
