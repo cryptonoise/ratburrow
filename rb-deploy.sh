@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.73"
+RB_PART_VERSION="4.74"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -1690,8 +1690,9 @@ cat > /usr/local/bin/chain-health <<'EOT_H'
 #   chain-health          обновить состояние
 #   chain-health --show   показать состояние (его выводит и chain-status)
 # Адаптивность: при высокой нагрузке (передача данных, ЦПУ, ОЗУ) сторож не рвёт соединения. Сквозная проверка откладывается и сбоем не считается,
-# перезапуск моста откладывается, а исходящая скорость мягко ограничивается общим бюджетом (fq maxrate на основном интерфейсе, потолок на поток считается
-# по спросу активных потоков). Устойчивые TCP-повторы на загруженном исходящем интерфейсе тоже запускают регулятор; лимит ослабляется после затишья.
+# перезапуск моста откладывается. Скорость ограничивается (fq maxrate на основном интерфейсе) только в двух случаях: угроза самой службе (ОЗУ почти кончилась,
+# процессор не успевает даже служебные задачи) или устойчивые TCP-повторы на исходящих потоках. Ограничение по повторам пробное: оно остаётся, только если повторы
+# снизились, а скорость не просела. Любое ограничение ограничено по времени и после снятия выдерживает паузу: застрять на сниженной скорости оно не может.
 H=${CHAIN_HEALTH_FILE:-/var/lib/chain/health}
 ST=${CHAIN_HEALTH_STATE:-/var/lib/chain/state}
 MET=${CHAIN_HEALTH_METRICS:-/var/lib/chain/metrics}
@@ -1705,10 +1706,20 @@ sv() { sed -n "s/^$1=//p" "$ST" 2>/dev/null | head -n1; }
 setst() { { grep -v "^$1=" "$ST" 2>/dev/null || true; printf '%s=%s\n' "$1" "$2"; } > "$ST.tmp" && mv -f "$ST.tmp" "$ST"; }
 inc() { /usr/local/bin/chain-incident "$@" >/dev/null 2>&1 || true; }
 MARK=${CHAIN_MARKER_FILE:-/root/.chain-setup.installed}
-GOV_MIN_TX=25        # Мбит/с: если исходящего трафика меньше, перегрузка не из-за скорости — ограничивать нечего
-GOV_MIN_BUDGET=20    # Мбит/с: общий бюджет ниже не опускается
-GOV_MIN_FLOW=3       # Мбит/с: потолок на один поток ниже не опускается
-GOV_MAX_LVL=6        # число шагов ужесточения (каждый шаг: бюджет × 0,75)
+GOV_MIN_TX=25        # Мбит/с: аварийное ограничение (ОЗУ, ЦПУ) включается, только если исходящего трафика не меньше
+GOV_MIN_BUDGET=40    # Мбит/с: общий бюджет при аварийном ограничении ниже не опускается
+GOV_MIN_FLOW=8       # Мбит/с: потолок на один поток ниже не опускается (в потоке моста идут сразу несколько загрузок)
+GOV_SOFT_PCT=80      # аварийный уровень 1: бюджет = доля недавнего пика исходящей скорости, %
+GOV_HARD_PCT=55      # аварийный уровень 2 (только при остатке ОЗУ меньше 60 МБ), %
+GOV_MAX_LVL=2
+GOV_MAX_SECS=240     # аварийное ограничение держится не дольше этого времени подряд
+GOV_COOLDOWN=900     # после снятия по времени аварийное ограничение не включается 15 минут (кроме остатка ОЗУ меньше 60 МБ)
+GOV_NET_MIN_TX=20    # Мбит/с: ограничение по повторам включается, только если исходящего трафика не меньше (иначе потолок в 20 Мбит/с ничего не меняет)
+GOV_NET_PCT=85       # бюджет пробного ограничения: доля исходящей скорости в момент включения, %
+GOV_NET_FLOOR_PCT=60 # ...но не ниже этой доли недавнего пика, %: ограничение не может превратиться в провал скорости
+GOV_NET_MAX_SECS=600 # пробное ограничение держится не дольше этого времени, затем GOV_NET_PAUSE секунд пауза и новая проба, если повторы вернулись
+GOV_NET_PAUSE=300
+GOV_NET_COOLDOWN=900 # если ограничение не помогло (повторы не снизились или скорость просела), следующая проба не раньше
 GOVF=${CHAIN_GOV_FILE:-/run/chain-governor}   # состояние регулятора: в /run, после перезагрузки ограничения нет и состояние сбрасывается само
 gget() { sed -n "s/^$1=//p" "$GOVF" 2>/dev/null | head -n1; }
 gset() { { grep -v "^$1=" "$GOVF" 2>/dev/null || true; printf '%s=%s\n' "$1" "$2"; } > "$GOVF.tmp" && mv -f "$GOVF.tmp" "$GOVF"; }
@@ -1814,10 +1825,15 @@ fi
 setst cf "$cf"
 
 # ── адаптивный регулятор нагрузки ──
-# Мерит нагрузку (ЦПУ, давление ЦПУ, свободная ОЗУ, трафик интерфейса). busy — занято: проверки откладываются; over — перегрузка: исходящая скорость ограничивается.
-# Ограничение — общий бюджет (Мбит/с), который делится между потоками по справедливости (max-min): поток, которому нужно меньше его доли, не ограничен вовсе,
-# а неиспользованное достаётся быстрым потокам. Одна большая загрузка при малом числе активных потоков получает почти весь бюджет.
-# Бюджет берётся по факту (85% исходящего трафика в момент перегрузки), ужесточается на 25% за шаг и возвращается шагами, когда нагрузка спала.
+# Мерит нагрузку (ЦПУ, давление ЦПУ, свободная ОЗУ, трафик интерфейса) и долю повторов TCP. busy — занято: проверки откладываются, мост не перезапускается.
+# Высокий ЦПУ на одном ядре во время передачи данных — норма, поэтому сам по себе скорость не режет. Ограничение — общий бюджет (Мбит/с), который делится между потоками
+# по справедливости (max-min): поток, которому нужно меньше его доли, не ограничен вовсе, неиспользованное достаётся быстрым.
+# Два вида ограничения, оба временные:
+#   load — угроза службе: свободной ОЗУ меньше 100 МБ или ЦПУ занят так, что не успевают служебные задачи (нагрузка ≥ 400% и давление ≥ 80). Бюджет — 80% недавнего пика
+#          (не ниже 40 Мбит/с); второй уровень (55%) только при остатке ОЗУ меньше 60 МБ; не дольше 4 минут подряд, затем пауза 15 минут.
+#   tcp  — устойчивые повторы (≥ 3% по ВСЕМ потокам, два замера подряд) при исходящем трафике от 20 Мбит/с. Это проба: бюджет 85% скорости на момент включения (не ниже 60% пика);
+#          через минуту повторы должны снизиться минимум на четверть, а скорость остаться не ниже 70% прежней. Не помогло — снимается, пауза 15 минут. Помогло — держится до 10 минут,
+#          потом пауза и новая проба, если повторы вернулись. Ужесточения шагами нет.
 gov_dev=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
 ncpu=$(nproc 2>/dev/null || echo 1)
 l1=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)
@@ -1837,7 +1853,8 @@ if [ -n "$gov_dev" ]; then
     gset nb "$nb"; gset tb "$tb"; gset nb_ts "$now"
   fi
 fi
-# Доля повторов только на активных TCP-потоках сервера: сравниваем прирост retrans с data_segs_out.
+# Доля повторов по активным TCP-потокам RELAY: прирост retrans к data_segs_out по ВСЕМ потокам. Поток без поля retrans в ss считается с нулём повторов (ss выводит это поле только
+# после первой повторной передачи): иначе чистые потоки выпадают из знаменателя и доля завышается (один поток с повторами из восьми давал 6% при реальных 0,04%).
 # Адреса хранятся лишь в снимке /run и не попадают в журнал; при смене набора соединений берём только пары, видимые в обоих снимках.
 gov_loss() {
   local snap="$GOVF.tcpflows" pts; pts=$(gget loss_ts); pts=${pts:-0}
@@ -1846,35 +1863,39 @@ gov_loss() {
       while ((getline ln < snap) > 0) { n = split(ln, a, " "); if (n >= 3) { prev[a[1]] = a[2] + 0; prevds[a[1]] = a[3] + 0 } }
       close(snap); dt = now - pts
     }
-    /^(ESTAB|[0-9])/ { o = ($1 ~ /^ESTAB/) ? 1 : 0; key = $(3 + o) "|" $(4 + o); ds = 0; next }
+    /^(ESTAB|[0-9])/ { o = ($1 ~ /^ESTAB/) ? 1 : 0; key = $(3 + o) "|" $(4 + o); next }
     key != "" {
+      ds = 0; rt = 0
       if (match($0, /data_segs_out:[0-9]+/)) ds = substr($0, RSTART + 14, RLENGTH - 14) + 0
-      if (match($0, /retrans:[0-9]+\/[0-9]+/)) {
-        split(substr($0, RSTART + 8, RLENGTH - 8), rr, "/"); rt = rr[2] + 0
-        cur[key] = rt; curds[key] = ds; key = ""
-      }
+      if (match($0, /retrans:[0-9]+\/[0-9]+/)) { split(substr($0, RSTART + 8, RLENGTH - 8), rr, "/"); rt = rr[2] + 0 }
+      cur[key] = rt; curds[key] = ds; key = ""
     }
     END {
       dr = 0; dseg = 0
       for (k in cur) {
         print k, cur[k], curds[k] > snap
-        if ((k in prev) && (k in prevds) && dt > 0 && dt <= 120 && cur[k] >= prev[k] && curds[k] >= prevds[k]) {
-          dr += cur[k] - prev[k]; dseg += curds[k] - prevds[k]
-        }
+        if ((k in prev) && (k in prevds) && dt > 0 && dt <= 120 && cur[k] >= prev[k] && curds[k] >= prevds[k]) { dr += cur[k] - prev[k]; dseg += curds[k] - prevds[k] }
       }
       close(snap)
       if (dseg > 0) printf "%d\n", dr * 10000 / dseg; else print 0
     }'
   gset loss_ts "$now"
 }
+# недавний пик исходящей скорости (убывает на 3% за замер, полураспад ≈ 11 мин): от него считаются бюджеты и нижние пределы
+gpk=$(gget peak); [[ "$gpk" =~ ^[0-9]+$ ]] || gpk=0
+gdec=$(( gpk * 97 / 100 ))
+if [ "$txr" -ge "$gdec" ]; then gpk=$txr; else gpk=$gdec; fi
+gset peak "$gpk"
 retrans_bp=$(gov_loss); retrans_bp=${retrans_bp:-0}; gset retrans_bp "$retrans_bp"
 nco=$(gget nco); [[ "$nco" =~ ^[0-9]+$ ]] || nco=0
-if [ "$txr" -ge 2 ] && [ "$retrans_bp" -ge 300 ]; then nco=$((nco + 1)); else nco=0; fi
+if [ "$txr" -ge "$GOV_NET_MIN_TX" ] && [ "$retrans_bp" -ge 300 ]; then nco=$((nco + 1)); else nco=0; fi
 gset nco "$nco"
 net_over=0; [ "$nco" -ge 2 ] && net_over=1
-cpu_over=0; if [ "$lpct" -ge 150 ] || [ "$psi" -ge 50 ] || [ "$memav" -lt 100 ]; then cpu_over=1; fi
+emerg=0; crit=0
+if [ "$memav" -lt 100 ] || { [ "$lpct" -ge 400 ] && [ "$psi" -ge 80 ]; }; then emerg=1; fi
+if [ "$memav" -lt 60 ]; then crit=1; emerg=1; fi
 over=0; busy=0
-if [ "$cpu_over" = 1 ] || [ "$net_over" = 1 ]; then over=1; fi
+if [ "$emerg" = 1 ] || [ "$net_over" = 1 ]; then over=1; fi
 if [ "$over" = 1 ] || [ "$lpct" -ge 80 ] || [ "$psi" -ge 25 ] || [ "$memav" -lt 200 ] || [ "$rate" -ge 100 ]; then busy=1; fi
 
 # потолок скорости на каждый поток на основном интерфейсе: fq maxrate. Соединения не рвутся: TCP сам подстраивается, давление идёт до отправителя
@@ -1923,59 +1944,70 @@ gov_cap() {
     }'
   return 0
 }
-gl=$(gget lvl); gc=$(gget calm); go=$(gget oc); gts=$(gget ts); b0=$(gget bud0); gcap=$(gget cap)
-[[ "$gl" =~ ^[0-9]+$ ]] && [ "$gl" -le "$GOV_MAX_LVL" ] || gl=0
+gl=$(gget lvl); gc=$(gget calm); go=$(gget oc); gts=$(gget ts); b0=$(gget bud0); gcap=$(gget cap); gcool=$(gget cool)
+gk=$(gget reason); br=$(gget base_r); bt=$(gget base_t); gchk=$(gget chk)
+[[ "$gl" =~ ^[0-9]+$ ]] || gl=0; [ "$gl" -le "$GOV_MAX_LVL" ] || gl=$GOV_MAX_LVL   # уровень вне диапазона не обнуляем: потолок снимется обычным порядком
 [[ "$gc" =~ ^[0-9]+$ ]] || gc=0; [[ "$go" =~ ^[0-9]+$ ]] || go=0; [[ "$gts" =~ ^[0-9]+$ ]] || gts=0
-[[ "$b0" =~ ^[0-9]+$ ]] || b0=0; [[ "$gcap" =~ ^[0-9]+$ ]] || gcap=0
-nl=$gl
-if [ "$over" = 1 ]; then
-  go=$((go + 1)); gc=0
-  # реагируем на перегрузку, которая держится минимум два замера (≈1 мин): короткий всплеск (начало загрузки, шквал рукопожатий) скорость не режет
-  if [ "$go" -ge 2 ] && [ $((now - gts)) -ge 60 ]; then
-    if [ "$gl" -eq 0 ]; then
-      min_tx=$GOV_MIN_TX; min_budget=$GOV_MIN_BUDGET; min_flow=$GOV_MIN_FLOW
-      if [ "$net_over" = 1 ] && [ "$cpu_over" = 0 ]; then min_tx=2; min_budget=2; min_flow=1; fi
-      if [ "$txr" -ge "$min_tx" ]; then
-        b0=$(( txr * 85 / 100 )); [ "$b0" -ge "$min_budget" ] || b0=$min_budget; nl=1
-        if [ "$net_over" = 1 ] && [ "$cpu_over" = 0 ]; then gset reason tcp; else gset reason load; fi
-      fi
-    elif [ "$gl" -lt "$GOV_MAX_LVL" ]; then
-      if [ "$cpu_over" = 1 ] && [ "$(gget reason)" = tcp ]; then
-        b0=$(( txr * 85 / 100 )); [ "$b0" -ge "$GOV_MIN_BUDGET" ] || b0=$GOV_MIN_BUDGET
-        nl=1; gset reason load
-      else nl=$((gl + 1)); fi
-    fi
+[[ "$b0" =~ ^[0-9]+$ ]] || b0=0; [[ "$gcap" =~ ^[0-9]+$ ]] || gcap=0; [[ "$gcool" =~ ^[0-9]+$ ]] || gcool=0
+[[ "$br" =~ ^[0-9]+$ ]] || br=0; [[ "$bt" =~ ^[0-9]+$ ]] || bt=0; [[ "$gchk" =~ ^[0-9]+$ ]] || gchk=0
+[ "$gk" = tcp ] || gk=load
+# потолок остался без уровня (сбой, прежняя версия): снимаем
+if [ "$gl" -eq 0 ] && [ "$gcap" -gt 0 ]; then gov_apply 0; gset cap 0; gset bud 0; gcap=0; fi
+want=0; [ "$emerg" = 1 ] && want=1; [ "$crit" = 1 ] && want=2
+if [ "$emerg" = 1 ]; then go=$((go + 1)); gc=0; else go=0; gc=$((gc + 1)); fi
+nl=$gl; nk=$gk; rel=""; held=$((now - gts))
+if [ "$gl" -eq 0 ]; then
+  if [ "$want" -gt 0 ] && { [ "$go" -ge 2 ] || [ "$want" -eq 2 ]; } && { [ "$want" -eq 2 ] || { [ "$now" -ge "$gcool" ] && [ "$txr" -ge "$GOV_MIN_TX" ]; }; }; then
+    # аварийное: давление держится минимум два замера (≈1 мин); остаток ОЗУ меньше 60 МБ — сразу, без паузы и порога скорости
+    nl=$want; nk=load; gts=$now; b0=$gpk; [ "$txr" -le "$b0" ] || b0=$txr
+  elif [ "$net_over" = 1 ] && [ "$now" -ge "$gcool" ]; then
+    # пробное ограничение по повторам (txr уже не меньше GOV_NET_MIN_TX: иначе nco не растёт)
+    nl=1; nk=tcp; gts=$now; b0=$txr; br=$retrans_bp; bt=$txr; gchk=0
   fi
+elif [ "$gk" = tcp ]; then
+  if [ "$want" -gt 0 ] && [ "$go" -ge 2 ]; then
+    nl=$want; nk=load; gts=$now; b0=$gpk; [ "$txr" -le "$b0" ] || b0=$txr   # угроза службе важнее пробы
+  elif [ "$gchk" = 0 ] && [ "$held" -ge 60 ]; then
+    # проверка эффекта: повторы снизились минимум на четверть, скорость не ниже 70% прежней
+    if [ $((retrans_bp * 100)) -le $((br * 75)) ] && [ $((txr * 100)) -ge $((bt * 70)) ]; then gchk=1
+    else nl=0; rel=useless; gcool=$((now + GOV_NET_COOLDOWN)); fi
+  elif [ "$held" -ge "$GOV_NET_MAX_SECS" ]; then nl=0; rel=time; gcool=$((now + GOV_NET_PAUSE)); fi
 else
-  go=0
-  if [ "$lpct" -lt 110 ] && [ "$psi" -lt 30 ] && [ "$memav" -ge 250 ]; then
-    gc=$((gc + 1))
-    if [ "$gl" -gt 0 ] && [ "$gc" -ge 4 ]; then nl=$((gl - 1)); gc=0; fi   # возвращаем на шаг после ~2 мин без перегрузки
-  else gc=0; fi
+  if [ "$held" -ge "$GOV_MAX_SECS" ]; then nl=0; rel=time; gcool=$((now + GOV_COOLDOWN))
+  elif [ "$want" -gt "$gl" ]; then nl=$want
+  elif [ "$gc" -ge 2 ]; then nl=$((gl - 1)); gc=0; rel=calm; fi   # давление спало ≈ на минуту: снимаем по шагу
 fi
-gset calm "$gc"; gset oc "$go"
+gset calm "$gc"; gset oc "$go"; gset cool "$gcool"; gset ts "$gts"; gset bud0 "$b0"; gset base_r "$br"; gset base_t "$bt"; gset chk "$gchk"
 fr=""; na=0; gbud=0; ncap=0
 if [ "$over" = 1 ] || [ "$nl" -gt 0 ]; then
   fr=$(gov_flows); na=$(printf '%s\n' "$fr" | grep -c . || true)
 elif [ -e "$GOVF.flows" ]; then rm -f "$GOVF.flows"; gset fl_ts 0; fi
 if [ "$nl" -gt 0 ]; then
-  active_min_budget=$GOV_MIN_BUDGET; active_min_flow=$GOV_MIN_FLOW
-  if [ "$(gget reason)" = tcp ]; then active_min_budget=2; active_min_flow=1; fi
-  gbud=$(awk -v b="$b0" -v l="$nl" -v m="$active_min_budget" 'BEGIN { x = b; for (i = 1; i < l; i++) x = x * 0.75; x = int(x); if (x < m) x = m; print x }')
-  ncap=$(printf '%s\n' "$fr" | gov_cap "$gbud" "$gcap" "$active_min_flow")
+  if [ "$nk" = tcp ]; then
+    gbud=$(( b0 * GOV_NET_PCT / 100 )); gfl=$(( gpk * GOV_NET_FLOOR_PCT / 100 )); [ "$gfl" -ge 20 ] || gfl=20
+    [ "$gbud" -ge "$gfl" ] || gbud=$gfl
+  else
+    gpc=$GOV_SOFT_PCT; [ "$nl" -ge 2 ] && gpc=$GOV_HARD_PCT
+    gbud=$(( b0 * gpc / 100 )); [ "$gbud" -ge "$GOV_MIN_BUDGET" ] || gbud=$GOV_MIN_BUDGET
+  fi
+  ncap=$(printf '%s\n' "$fr" | gov_cap "$gbud" "$gcap" "$GOV_MIN_FLOW")
   chg=0
-  { [ "$nl" != "$gl" ] || [ "$gcap" -eq 0 ]; } && chg=1
+  { [ "$nl" != "$gl" ] || [ "$nk" != "$gk" ] || [ "$gcap" -eq 0 ]; } && chg=1
   if [ "$chg" = 0 ] && awk -v a="$ncap" -v b="$gcap" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d * 100 >= b * 15) }'; then chg=1; fi   # потолок перенастраивается, если сдвинулся на 15% и больше
   if [ "$chg" = 1 ]; then gov_apply "$ncap"; gset cap "$ncap"; gcap=$ncap; fi
-  gset bud "$gbud"; gset na "$na"
+  gset bud "$gbud"; gset na "$na"; gset reason "$nk"
 fi
-if [ "$nl" != "$gl" ]; then
-  gset lvl "$nl"; gset ts "$now"; gset bud0 "$b0"
-  if [ "$nl" -gt 0 ]; then
-    inc --info "нагрузка" "адаптивное ограничение скорости: уровень $nl, причина $(gget reason), повторы TCP ${retrans_bp} bp, бюджет ${gbud} Мбит/с, потолок на поток ${ncap} Мбит/с (активных потоков: $na); ЦПУ ${lpct}%, давление ЦПУ ${psi}, свободно ОЗУ ${memav} МБ, исходящий трафик ${txr} Мбит/с; соединения не обрываются"
-  else
+if [ "$nl" != "$gl" ] || [ "$nk" != "$gk" ]; then
+  gset lvl "$nl"
+  if [ "$nl" -gt "$gl" ] || { [ "$nl" -gt 0 ] && [ "$nk" != "$gk" ]; }; then
+    inc --info "нагрузка" "ограничение скорости: уровень $nl, причина $nk, повторы TCP ${retrans_bp} bp, бюджет ${gbud} Мбит/с, потолок на поток ${ncap} Мбит/с (активных потоков: $na); ЦПУ ${lpct}%, свободно ОЗУ ${memav} МБ, исходящий трафик ${txr} Мбит/с; соединения не обрываются"
+  elif [ "$nl" -eq 0 ]; then
     gov_apply 0; gset cap 0; gset bud 0; gset reason ""; gcap=0
-    inc --ok "нагрузка" "нагрузка спала, ограничение скорости снято"
+    case "$rel" in
+      useless) inc --info "нагрузка" "ограничение скорости не помогло (повторы не снизились или скорость просела): снято, пауза ${GOV_NET_COOLDOWN} с; причина не в скорости RELAY" ;;
+      time) inc --info "нагрузка" "ограничение скорости снято по времени, пауза до следующей пробы" ;;
+      *) inc --ok "нагрузка" "нагрузка спала, ограничение скорости снято" ;;
+    esac
   fi
   gl=$nl
 fi

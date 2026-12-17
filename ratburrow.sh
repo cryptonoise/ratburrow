@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-RB_VERSION="4.73"
+RB_VERSION="4.74"
 NAME="RatBurrow"
 
 set -u
@@ -447,6 +447,7 @@ tune_network() {
       "net.ipv4.tcp_wmem=4096 262144 33554432" \
       "net.ipv4.tcp_mtu_probing=1" \
       "net.ipv4.tcp_slow_start_after_idle=0" \
+      "net.ipv4.tcp_no_metrics_save=1" \
       "net.core.netdev_max_backlog=16384" \
       "net.core.somaxconn=4096" \
       "net.ipv4.tcp_max_syn_backlog=8192" \
@@ -459,6 +460,8 @@ tune_network() {
     if [ -e /proc/sys/net/mptcp/enabled ]; then echo "net.mptcp.enabled=0"; fi   # MPTCP не используется: лишнюю поверхность отключаем
   } > "$f"
   sysctl -q -p "$f" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+  # ядро помнит ssthresh/rtt по адресам прошлых соединений и подмешивает их в новые: после сотен соединений с потерями каждое следующее стартует осторожнее; кэш сбрасывается только перезагрузкой
+  ip tcp_metrics flush >/dev/null 2>&1 || true
   net_tune_install
   # журнал systemd не должен разрастаться на маленьком VPS
   mkdir -p /etc/systemd/journald.conf.d
