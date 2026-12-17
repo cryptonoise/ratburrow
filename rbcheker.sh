@@ -19,7 +19,7 @@ if [ ! -t 0 ] && [ -z "${RB_SELF:-}" ]; then
 fi
 [ -n "${RB_SELF:-}" ] && rm -f "$RB_SELF"
 
-RB_VERSION="3.5"
+RB_VERSION="3.6"
 set -o pipefail
 
 case "$(uname -s)" in
@@ -721,9 +721,30 @@ if command -v ethtool >/dev/null 2>&1; then
   ringc=${rg% *}; ringm=${rg#* }
   [ -n "$ringc" ] && [ "$ringc" != "$rg" ] && echo "кольцо приёма NIC: сейчас $ringc, максимум $ringm"
 fi
-for k in net.ipv4.tcp_congestion_control net.core.default_qdisc net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_notsent_lowat net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem; do echo "$k = $(sysctl -n $k 2>/dev/null)"; done
+for k in net.ipv4.tcp_congestion_control net.core.default_qdisc net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_notsent_lowat net.ipv4.tcp_no_metrics_save net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem; do echo "$k = $(sysctl -n $k 2>/dev/null)"; done
 ctc=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null); ctm=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)
 [ -n "$ctc" ] && echo "conntrack:   $ctc из $ctm"
+echo "— регулятор скорости и состояние ядра"
+gf=${CHAIN_GOV_FILE:-/run/chain-governor}
+mrate=$(tc qdisc show dev "$dev" 2>/dev/null | grep -o 'maxrate [0-9.]*[KMG]bit' | head -n1 | awk '{ print $2 }')
+mrm=$(printf '%s' "$mrate" | awk '{ v = $0 + 0; if ($0 ~ /Gbit/) v *= 1000; else if ($0 ~ /Kbit/) v /= 1000; printf "%.0f", v }')
+if [ -n "$mrate" ]; then echo "потолок fq maxrate на интерфейсе: $mrate на каждый поток"; else echo "потолка fq maxrate на интерфейсе нет"; fi
+echo "#KV gov_maxrate_mbit=${mrm}"
+if [ -r "$gf" ]; then
+  gg() { sed -n "s/^$1=//p" "$gf" 2>/dev/null | head -n1; }
+  echo "регулятор: уровень $(gg lvl), причина $(gg reason), бюджет $(gg bud) Мбит/с, потолок на поток $(gg cap) Мбит/с, пик исходящей $(gg peak) Мбит/с, повторы TCP $(gg retrans_bp) bp, пауза до $(gg cool)"
+  echo "#KV gov_lvl=$(gg lvl)"; echo "#KV gov_reason=$(gg reason)"; echo "#KV gov_bud=$(gg bud)"; echo "#KV gov_cap=$(gg cap)"; echo "#KV gov_peak=$(gg peak)"
+fi
+if command -v chain-health >/dev/null 2>&1; then chain-health --show 2>/dev/null | grep -iE 'ограничен|регулятор' | head -n 3; fi
+if [ -s /var/log/chain-incidents.log ]; then
+  echo "записи регулятора в журнале сбоев (6 последних):"; grep 'ограничение скорости' /var/log/chain-incidents.log 2>/dev/null | tail -n 6 | cut -c1-260
+fi
+cw=$(ss -tan state close-wait 2>/dev/null | tail -n +2 | wc -l)
+tmu=$(awk '/^TCP:/ { for (i = 1; i <= NF; i++) if ($i == "mem") print $(i + 1) }' /proc/net/sockstat 2>/dev/null)
+tmp=$(awk '{ print $2 }' /proc/sys/net/ipv4/tcp_mem 2>/dev/null)
+tmt=$(ip tcp_metrics show 2>/dev/null | wc -l)
+echo "память TCP: ${tmu:-?} стр. при пороге давления ${tmp:-?}; сокетов в CLOSE_WAIT: $cw; записей tcp_metrics: $tmt"
+echo "#KV tcp_mem_used=${tmu}"; echo "#KV tcp_mem_press=${tmp}"; echo "#KV closewait=${cw}"; echo "#KV tcp_metrics=${tmt}"
 echo "— соединения"
 ss -s 2>/dev/null | head -n 4
 if [ "$role" = relay ]; then filter="sport = :443"; else filter="dport = :443"; fi
@@ -2440,6 +2461,17 @@ analyze() {
       if [ "$sp" -gt 80 ]; then fnd 2 $seg "$HN: своп заполнен на ${sp}%: канал при этом почти неработающий."
       elif [ "$sp" -gt 50 ]; then fnd 1 $seg "$HN: своп заполнен на ${sp}%."; fi
     fi
+    local gmr glv grs gbd gcp cwn tcpm_u tcpm_p
+    gmr=$(kvn "$f" gov_maxrate_mbit); glv=$(kvn "$f" gov_lvl); grs=$(kvget "$f" gov_reason); gbd=$(kvn "$f" gov_bud); gcp=$(kvn "$f" gov_cap)
+    cwn=$(kvn "$f" closewait); tcpm_u=$(kvn "$f" tcp_mem_used); tcpm_p=$(kvn "$f" tcp_mem_press)
+    if [ -n "$gmr" ] && [ "$gmr" -gt 0 ]; then
+      fnd 2 $seg "$HN: на интерфейсе стоит потолок fq maxrate ${gmr} Мбит/с на поток (регулятор: уровень ${glv:-?}, причина ${grs:-?}, общий бюджет ${gbd:-?} Мбит/с): скорость в тестах ограничена им, а не каналом. Это защитный механизм, во время обычной передачи он включаться не должен."
+    elif [ -n "$glv" ] && [ "$glv" -gt 0 ]; then
+      fnd 1 $seg "$HN: регулятор в состоянии «уровень ${glv}», но потолка fq на интерфейсе нет: состояние регулятора и ядро расходятся."
+    fi
+    [ -n "$m_a" ] && [ "$m_a" -lt 100 ] && fnd 1 $seg "$HN: свободно ${m_a} МБ ОЗУ: это ниже порога 100 МБ, при котором регулятор включает аварийное ограничение скорости."
+    [ -n "$cwn" ] && [ "$cwn" -gt 300 ] && fnd 1 $seg "$HN: ${cwn} сокетов в CLOSE_WAIT: приложение не закрывает соединения после закрытия с другой стороны (копится до перезапуска службы или перезагрузки)."
+    if [ -n "$tcpm_u" ] && [ -n "$tcpm_p" ] && [ "$tcpm_p" -gt 0 ] && awk -v a="$tcpm_u" -v b="$tcpm_p" 'BEGIN { exit !(a > b * 0.8) }'; then fnd 1 $seg "$HN: память TCP ${tcpm_u} стр. при пороге давления ${tcpm_p}: ядро близко к урезанию окон сокетов."; fi
     [ -n "$oom" ] && [ "$oom" -gt 0 ] && fnd 1 $seg "$HN: в журнале ядра $oom записей OOM-killer: процессы убивались из-за нехватки памяти."
     [ -n "$ctf" ] && [ "$ctf" -gt 0 ] && fnd 2 $seg "$HN: переполнение таблицы conntrack ($ctf записей в журнале ядра): новые соединения отбрасываются."
     if [ -n "$ct" ] && [ -n "$ctm" ] && [ "$ctm" -gt 0 ] && awk -v a="$ct" -v b="$ctm" 'BEGIN { exit !(a > b * 0.8) }'; then fnd 2 $seg "$HN: таблица conntrack заполнена на $((ct * 100 / ctm))% ($ct из $ctm)."; fi

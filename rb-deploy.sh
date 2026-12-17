@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RatBurrow: служебные скрипты RELAY и BACKEND (make_scripts: создаются в $TMPD).
 # Часть основного скрипта: подключается из ratburrow.sh (source) и отдельно не запускается.
-RB_PART_VERSION="4.74"
+RB_PART_VERSION="4.75"
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "Это часть RatBurrow, запускайте ratburrow.sh"; exit 1; fi
 
 # ───────────────────────── скрипты установки (создаются в $TMPD) ─────────────────────────
@@ -1714,6 +1714,7 @@ GOV_HARD_PCT=55      # аварийный уровень 2 (только при 
 GOV_MAX_LVL=2
 GOV_MAX_SECS=240     # аварийное ограничение держится не дольше этого времени подряд
 GOV_COOLDOWN=900     # после снятия по времени аварийное ограничение не включается 15 минут (кроме остатка ОЗУ меньше 60 МБ)
+GOV_NET_ON=0         # 1 — включить пробное ограничение по повторам TCP. По умолчанию выключено: при BBR повторы ≥3% на обычной передаче — норма, проба срабатывала в начале каждой загрузки и держала потолок до 10 минут
 GOV_NET_MIN_TX=20    # Мбит/с: ограничение по повторам включается, только если исходящего трафика не меньше (иначе потолок в 20 Мбит/с ничего не меняет)
 GOV_NET_PCT=85       # бюджет пробного ограничения: доля исходящей скорости в момент включения, %
 GOV_NET_FLOOR_PCT=60 # ...но не ниже этой доли недавнего пика, %: ограничение не может превратиться в провал скорости
@@ -1890,7 +1891,7 @@ retrans_bp=$(gov_loss); retrans_bp=${retrans_bp:-0}; gset retrans_bp "$retrans_b
 nco=$(gget nco); [[ "$nco" =~ ^[0-9]+$ ]] || nco=0
 if [ "$txr" -ge "$GOV_NET_MIN_TX" ] && [ "$retrans_bp" -ge 300 ]; then nco=$((nco + 1)); else nco=0; fi
 gset nco "$nco"
-net_over=0; [ "$nco" -ge 2 ] && net_over=1
+net_over=0; [ "$GOV_NET_ON" = 1 ] && [ "$nco" -ge 2 ] && net_over=1
 emerg=0; crit=0
 if [ "$memav" -lt 100 ] || { [ "$lpct" -ge 400 ] && [ "$psi" -ge 80 ]; }; then emerg=1; fi
 if [ "$memav" -lt 60 ]; then crit=1; emerg=1; fi
@@ -1962,7 +1963,7 @@ if [ "$gl" -eq 0 ]; then
     nl=$want; nk=load; gts=$now; b0=$gpk; [ "$txr" -le "$b0" ] || b0=$txr
   elif [ "$net_over" = 1 ] && [ "$now" -ge "$gcool" ]; then
     # пробное ограничение по повторам (txr уже не меньше GOV_NET_MIN_TX: иначе nco не растёт)
-    nl=1; nk=tcp; gts=$now; b0=$txr; br=$retrans_bp; bt=$txr; gchk=0
+    nl=1; nk=tcp; gts=$now; b0=$gpk; [ "$txr" -le "$b0" ] || b0=$txr; br=$retrans_bp; bt=$b0; gchk=0
   fi
 elif [ "$gk" = tcp ]; then
   if [ "$want" -gt 0 ] && [ "$go" -ge 2 ]; then
